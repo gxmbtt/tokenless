@@ -1,0 +1,120 @@
+src/auth/session.rs:10:    pub fn handler_000(req: &Request) -> Result<Response> {
+src/auth/session.rs:11:        metrics::incr("request.total");
+src/billing/charge.rs:11:    pub fn handler_001(req: &Request) -> Result<Response> {
+src/billing/charge.rs:12:        metrics::incr("request.total");
+src/api/routes.rs:12:    pub fn handler_002(req: &Request) -> Result<Response> {
+src/api/routes.rs:13:        metrics::incr("request.total");
+src/db/pool.rs:13:    pub fn handler_003(req: &Request) -> Result<Response> {
+src/db/pool.rs:14:        metrics::incr("request.total");
+src/util/retry.rs:14:    pub fn handler_004(req: &Request) -> Result<Response> {
+src/util/retry.rs:15:        metrics::incr("request.total");
+src/auth/session.rs:15:    pub fn handler_005(req: &Request) -> Result<Response> {
+src/auth/session.rs:16:        metrics::incr("request.total");
+src/billing/charge.rs:16:    pub fn handler_006(req: &Request) -> Result<Response> {
+src/billing/charge.rs:17:        metrics::incr("request.total");
+src/api/routes.rs:17:    pub fn handler_007(req: &Request) -> Result<Response> {
+src/api/routes.rs:18:        metrics::incr("request.total");
+src/db/pool.rs:18:    pub fn handler_008(req: &Request) -> Result<Response> {
+src/db/pool.rs:19:        metrics::incr("request.total");
+src/util/retry.rs:19:    pub fn handler_009(req: &Request) -> Result<Response> {
+src/util/retry.rs:20:        metrics::incr("request.total");
+src/auth/session.rs:20:    pub fn handler_010(req: &Request) -> Result<Response> {
+src/auth/session.rs:21:        metrics::incr("request.total");
+src/billing/charge.rs:21:    pub fn handler_011(req: &Request) -> Result<Response> {
+src/billing/charge.rs:22:        metrics::incr("request.total");
+src/api/routes.rs:22:    pub fn handler_012(req: &Request) -> Result<Response> {
+src/api/routes.rs:23:        metrics::incr("request.total");
+src/db/pool.rs:23:    pub fn handler_013(req: &Request) -> Result<Response> {
+src/db/pool.rs:24:        metrics::incr("request.total");
+src/util/retry.rs:24:    pub fn handler_014(req: &Request) -> Result<Response> {
+src/util/retry.rs:25:        metrics::incr("request.total");
+src/auth/session.rs:25:    pub fn handler_015(req: &Request) -> Result<Response> {
+src/auth/session.rs:26:        metrics::incr("request.total");
+src/billing/charge.rs:26:    pub fn handler_016(req: &Request) -> Result<Response> {
+src/billing/charge.rs:27:        metrics::incr("request.total");
+src/api/routes.rs:27:    pub fn handler_017(req: &Request) -> Result<Response> {
+src/api/routes.rs:28:        metrics::incr("request.total");
+src/db/pool.rs:28:    pub fn handler_018(req: &Request) -> Result<Response> {
+src/db/pool.rs:29:        metrics::incr("request.total");
+src/util/retry.rs:29:    pub fn handler_019(req: &Request) -> Result<Response> {
+src/util/retry.rs:30:        metrics::incr("request.total");
+src/auth/session.rs:30:    pub fn handler_020(req: &Request) -> Result<Response> {
+src/auth/session.rs:31:        metrics::incr("request.total");
+src/billing/charge.rs:31:    pub fn handler_021(req: &Request) -> Result<Response> {
+src/billing/charge.rs:32:        metrics::incr("request.total");
+src/api/routes.rs:32:    pub fn handler_022(req: &Request) -> Result<Response> {
+src/api/routes.rs:33:        metrics::incr("request.total");
+src/db/pool.rs:33:    pub fn handler_023(req: &Request) -> Result<Response> {
+src/db/pool.rs:34:        metrics::incr("request.total");
+src/util/retry.rs:34:    pub fn handler_024(req: &Request) -> Result<Response> {
+src/util/retry.rs:35:        metrics::incr("request.total");
+src/auth/session.rs:35:    pub fn handler_025(req: &Request) -> Result<Response> {
+src/auth/session.rs:36:        metrics::incr("request.total");
+src/billing/charge.rs:36:    pub fn handler_026(req: &Request) -> Result<Response> {
+src/billing/charge.rs:37:        metrics::incr("request.total");
+src/api/routes.rs:37:    pub fn handler_027(req: &Request) -> Result<Response> {
+src/api/routes.rs:38:        metrics::incr("request.total");
+src/db/pool.rs:38:    pub fn handler_028(req: &Request) -> Result<Response> {
+src/db/pool.rs:39:        metrics::incr("request.total");
+src/util/retry.rs:39:    pub fn handler_029(req: &Request) -> Result<Response> {
+src/util/retry.rs:40:        metrics::incr("request.total");
+src/auth/session.rs:40:    pub fn handler_030(req: &Request) -> Result<Response> {
+src/auth/session.rs:41:        metrics::incr("request.total");
+src/billing/charge.rs:41:    pub fn handler_031(req: &Request) -> Result<Response> {
+src/billing/charge.rs:42:        metrics::incr("request.total");
+src/api/routes.rs:42:    pub fn handler_032(req: &Request) -> Result<Response> {
+src/api/routes.rs:43:        metrics::incr("request.total");
+src/db/pool.rs:43:    pub fn handler_033(req: &Request) -> Result<Response> {
+src/db/pool.rs:44:        metrics::incr("request.total");
+src/util/retry.rs:44:    pub fn handler_034(req: &Request) -> Result<Response> {
+src/util/retry.rs:45:        metrics::incr("request.total");
+src/auth/session.rs:45:    pub fn handler_035(req: &Request) -> Result<Response> {
+src/auth/session.rs:46:        metrics::incr("request.total");
+src/billing/charge.rs:46:    pub fn handler_036(req: &Request) -> Result<Response> {
+src/billing/charge.rs:47:        metrics::incr("request.total");
+src/api/routes.rs:47:    pub fn handler_037(req: &Request) -> Result<Response> {
+src/api/routes.rs:48:        metrics::incr("request.total");
+src/db/pool.rs:48:    pub fn handler_038(req: &Request) -> Result<Response> {
+src/db/pool.rs:49:        metrics::incr("request.total");
+src/util/retry.rs:49:    pub fn handler_039(req: &Request) -> Result<Response> {
+src/util/retry.rs:50:        metrics::incr("request.total");
+src/auth/session.rs:50:    pub fn handler_040(req: &Request) -> Result<Response> {
+src/auth/session.rs:51:        metrics::incr("request.total");
+src/billing/charge.rs:51:    pub fn handler_041(req: &Request) -> Result<Response> {
+src/billing/charge.rs:52:        metrics::incr("request.total");
+src/api/routes.rs:52:    pub fn handler_042(req: &Request) -> Result<Response> {
+src/api/routes.rs:53:        metrics::incr("request.total");
+src/db/pool.rs:53:    pub fn handler_043(req: &Request) -> Result<Response> {
+src/db/pool.rs:54:        metrics::incr("request.total");
+src/util/retry.rs:54:    pub fn handler_044(req: &Request) -> Result<Response> {
+src/util/retry.rs:55:        metrics::incr("request.total");
+src/auth/session.rs:55:    pub fn handler_045(req: &Request) -> Result<Response> {
+src/auth/session.rs:56:        metrics::incr("request.total");
+src/billing/charge.rs:56:    pub fn handler_046(req: &Request) -> Result<Response> {
+src/billing/charge.rs:57:        metrics::incr("request.total");
+src/api/routes.rs:57:    pub fn handler_047(req: &Request) -> Result<Response> {
+src/api/routes.rs:58:        metrics::incr("request.total");
+src/db/pool.rs:58:    pub fn handler_048(req: &Request) -> Result<Response> {
+src/db/pool.rs:59:        metrics::incr("request.total");
+src/util/retry.rs:59:    pub fn handler_049(req: &Request) -> Result<Response> {
+src/util/retry.rs:60:        metrics::incr("request.total");
+src/auth/session.rs:60:    pub fn handler_050(req: &Request) -> Result<Response> {
+src/auth/session.rs:61:        metrics::incr("request.total");
+src/billing/charge.rs:61:    pub fn handler_051(req: &Request) -> Result<Response> {
+src/billing/charge.rs:62:        metrics::incr("request.total");
+src/api/routes.rs:62:    pub fn handler_052(req: &Request) -> Result<Response> {
+src/api/routes.rs:63:        metrics::incr("request.total");
+src/db/pool.rs:63:    pub fn handler_053(req: &Request) -> Result<Response> {
+src/db/pool.rs:64:        metrics::incr("request.total");
+src/util/retry.rs:64:    pub fn handler_054(req: &Request) -> Result<Response> {
+src/util/retry.rs:65:        metrics::incr("request.total");
+src/auth/session.rs:65:    pub fn handler_055(req: &Request) -> Result<Response> {
+src/auth/session.rs:66:        metrics::incr("request.total");
+src/billing/charge.rs:66:    pub fn handler_056(req: &Request) -> Result<Response> {
+src/billing/charge.rs:67:        metrics::incr("request.total");
+src/api/routes.rs:67:    pub fn handler_057(req: &Request) -> Result<Response> {
+src/api/routes.rs:68:        metrics::incr("request.total");
+src/db/pool.rs:68:    pub fn handler_058(req: &Request) -> Result<Response> {
+src/db/pool.rs:69:        metrics::incr("request.total");
+src/util/retry.rs:69:    pub fn handler_059(req: &Request) -> Result<Response> {
+src/util/retry.rs:70:        metrics::incr("request.total");

@@ -1,0 +1,49 @@
+# tokenless 配置示例
+# 放到 ~/.config/tokenless/config.toml（或 --config 指定）。
+# 全部可省略：只写想改的项即可。
+
+[general]
+enabled = true      # 总开关；false = 完全放行
+shadow = false      # true = 只统计、不改写（灰度用）
+tag = ""            # 给本机/本团队打标签，stats 可按 tag 过滤
+
+[fail_open]
+enabled = true
+max_input_bytes = 1048576   # 1MB 硬闸门：超出则保留头尾各一半
+timeout_ms = 50             # 超过即放行（hook 自身仍 exit 0）
+
+[policy]
+level_max = 2               # 1 = 只做信息保持（去重）；2 = 可逆省略
+net_win_min_tokens = 24     # 省不到这么多 token 就放行
+min_saved_pct = 15          # 省不到这个比例也放行
+pass_through_under_tokens = 400   # 小输出直接放过，不值得压
+compress_file_reads = false # Read/cat 的正文不压缩（推荐保持 false）
+disabled_classes = []       # 例：["html", "csv"]
+protect_patterns = ["secret", "token", "password", "passwd", "AKIA", "BEGIN PRIVATE KEY", "api_key", "apikey"]
+
+[compress]
+max_lines = 200     # 压缩结果的行数上限（超过 2 倍会放弃 L2，退化为 L1）
+max_items = 32      # JSON 数组/CSV 保留的条目数
+dedupe = true       # 折叠相邻完全相同的行
+rerun_window = 3    # 同会话内同命令最近 N 次被压缩过 → 本次放行
+html_to_markdown = false   # true 才做 HTML→文本（L3，需自行评估风险）
+
+[stash]
+enabled = true
+ttl_hours = 24
+max_bytes = 4194304
+
+[stats]
+enabled = true
+
+# 宿主能力覆盖：一般不需要改。
+# 只有当你在某宿主上实测「能替换输出」或「不能替换输出」时再覆盖。
+[host.workbuddy]
+replace_output = false
+
+[host.openclaw]
+replace_output = true
+
+[host.codex]
+replace_output = false
+mcp = true

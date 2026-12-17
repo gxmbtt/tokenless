@@ -1,0 +1,168 @@
+On branch main
+Your branch is up to date with 'origin/main'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+	modified:   src/module_000.rs
+	modified:   src/module_001.rs
+	modified:   src/module_002.rs
+	modified:   src/module_003.rs
+	modified:   src/module_004.rs
+	modified:   src/module_005.rs
+	modified:   src/module_006.rs
+	modified:   src/module_007.rs
+	modified:   src/module_008.rs
+	modified:   src/module_009.rs
+	modified:   src/module_010.rs
+	modified:   src/module_011.rs
+	modified:   src/module_012.rs
+	modified:   src/module_013.rs
+	modified:   src/module_014.rs
+	modified:   src/module_015.rs
+	modified:   src/module_016.rs
+	modified:   src/module_017.rs
+	modified:   src/module_018.rs
+	modified:   src/module_019.rs
+	modified:   src/module_020.rs
+	modified:   src/module_021.rs
+	modified:   src/module_022.rs
+	modified:   src/module_023.rs
+	modified:   src/module_024.rs
+	modified:   src/module_025.rs
+	modified:   src/module_026.rs
+	modified:   src/module_027.rs
+	modified:   src/module_028.rs
+	modified:   src/module_029.rs
+	modified:   src/module_030.rs
+	modified:   src/module_031.rs
+	modified:   src/module_032.rs
+	modified:   src/module_033.rs
+	modified:   src/module_034.rs
+	modified:   src/module_035.rs
+	modified:   src/module_036.rs
+	modified:   src/module_037.rs
+	modified:   src/module_038.rs
+	modified:   src/module_039.rs
+
+Untracked files:
+?? artifacts/build_000/output.bin
+?? artifacts/build_001/output.bin
+?? artifacts/build_002/output.bin
+?? artifacts/build_003/output.bin
+?? artifacts/build_004/output.bin
+?? artifacts/build_005/output.bin
+?? artifacts/build_006/output.bin
+?? artifacts/build_007/output.bin
+?? artifacts/build_008/output.bin
+?? artifacts/build_009/output.bin
+?? artifacts/build_010/output.bin
+?? artifacts/build_011/output.bin
+?? artifacts/build_012/output.bin
+?? artifacts/build_013/output.bin
+?? artifacts/build_014/output.bin
+?? artifacts/build_015/output.bin
+?? artifacts/build_016/output.bin
+?? artifacts/build_017/output.bin
+?? artifacts/build_018/output.bin
+?? artifacts/build_019/output.bin
+?? artifacts/build_020/output.bin
+?? artifacts/build_021/output.bin
+?? artifacts/build_022/output.bin
+?? artifacts/build_023/output.bin
+?? artifacts/build_024/output.bin
+?? artifacts/build_025/output.bin
+?? artifacts/build_026/output.bin
+?? artifacts/build_027/output.bin
+?? artifacts/build_028/output.bin
+?? artifacts/build_029/output.bin
+?? artifacts/build_030/output.bin
+?? artifacts/build_031/output.bin
+?? artifacts/build_032/output.bin
+?? artifacts/build_033/output.bin
+?? artifacts/build_034/output.bin
+?? artifacts/build_035/output.bin
+?? artifacts/build_036/output.bin
+?? artifacts/build_037/output.bin
+?? artifacts/build_038/output.bin
+?? artifacts/build_039/output.bin
+?? artifacts/build_040/output.bin
+?? artifacts/build_041/output.bin
+?? artifacts/build_042/output.bin
+?? artifacts/build_043/output.bin
+?? artifacts/build_044/output.bin
+?? artifacts/build_045/output.bin
+?? artifacts/build_046/output.bin
+?? artifacts/build_047/output.bin
+?? artifacts/build_048/output.bin
+?? artifacts/build_049/output.bin
+?? artifacts/build_050/output.bin
+?? artifacts/build_051/output.bin
+?? artifacts/build_052/output.bin
+?? artifacts/build_053/output.bin
+?? artifacts/build_054/output.bin
+?? artifacts/build_055/output.bin
+?? artifacts/build_056/output.bin
+?? artifacts/build_057/output.bin
+?? artifacts/build_058/output.bin
+?? artifacts/build_059/output.bin
+?? artifacts/build_060/output.bin
+?? artifacts/build_061/output.bin
+?? artifacts/build_062/output.bin
+?? artifacts/build_063/output.bin
+?? artifacts/build_064/output.bin
+?? artifacts/build_065/output.bin
+?? artifacts/build_066/output.bin
+?? artifacts/build_067/output.bin
+?? artifacts/build_068/output.bin
+?? artifacts/build_069/output.bin
+?? artifacts/build_070/output.bin
+?? artifacts/build_071/output.bin
+?? artifacts/build_072/output.bin
+?? artifacts/build_073/output.bin
+?? artifacts/build_074/output.bin
+?? artifacts/build_075/output.bin
+?? artifacts/build_076/output.bin
+?? artifacts/build_077/output.bin
+?? artifacts/build_078/output.bin
+?? artifacts/build_079/output.bin
+?? artifacts/build_080/output.bin
+?? artifacts/build_081/output.bin
+?? artifacts/build_082/output.bin
+?? artifacts/build_083/output.bin
+?? artifacts/build_084/output.bin
+?? artifacts/build_085/output.bin
+?? artifacts/build_086/output.bin
+?? artifacts/build_087/output.bin
+?? artifacts/build_088/output.bin
+?? artifacts/build_089/output.bin
+?? artifacts/build_090/output.bin
+?? artifacts/build_091/output.bin
+?? artifacts/build_092/output.bin
+?? artifacts/build_093/output.bin
+?? artifacts/build_094/output.bin
+?? artifacts/build_095/output.bin
+?? artifacts/build_096/output.bin
+?? artifacts/build_097/output.bin
+?? artifacts/build_098/output.bin
+?? artifacts/build_099/output.bin
+?? artifacts/build_100/output.bin
+?? artifacts/build_101/output.bin
+?? artifacts/build_102/output.bin
+?? artifacts/build_103/output.bin
+?? artifacts/build_104/output.bin
+?? artifacts/build_105/output.bin
+?? artifacts/build_106/output.bin
+?? artifacts/build_107/output.bin
+?? artifacts/build_108/output.bin
+?? artifacts/build_109/output.bin
+?? artifacts/build_110/output.bin
+?? artifacts/build_111/output.bin
+?? artifacts/build_112/output.bin
+?? artifacts/build_113/output.bin
+?? artifacts/build_114/output.bin
+?? artifacts/build_115/output.bin
+?? artifacts/build_116/output.bin
+?? artifacts/build_117/output.bin
+?? artifacts/build_118/output.bin
+?? artifacts/build_119/output.bin
+?? logs/session-2026-12-17.log

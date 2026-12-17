@@ -1,0 +1,11 @@
+{
+  "name": "@tokenless/dsh",
+  "version": "0.1.0",
+  "description": "tokenless for DeepSeek Harness: 在 tools/post-execute 压缩工具输出",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT",
+  "peerDependencies": {
+    "dsh": ">=0.1.0"
+  }
+}

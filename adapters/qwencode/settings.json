@@ -1,0 +1,9 @@
+{
+  "//": "tokenless：Qwen Code 当前宿主不可替换输出，只接 MCP 代理。合并进 ~/.qwen/settings.json。",
+  "mcpServers": {
+    "tokenless": {
+      "command": "tokenless",
+      "args": ["mcp", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}

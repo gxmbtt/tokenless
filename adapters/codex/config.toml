@@ -1,0 +1,5 @@
+# tokenless：Codex CLI 的 PostToolUse 不能替换输出，因此只接 MCP 代理。
+# 追加到 ~/.codex/config.toml。
+[mcp_servers.tokenless]
+command = "tokenless"
+args = ["mcp", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]

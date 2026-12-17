@@ -1,0 +1,23 @@
+{
+  "//": "tokenless：Qoder CLI PostToolUse 输出改写 + MCP 兜底。合并进 ~/.qoder/settings.json。",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tokenless hook --host qoder --event post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "mcpServers": {
+    "tokenless": {
+      "command": "tokenless",
+      "args": ["mcp", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}

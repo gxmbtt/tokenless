@@ -1,0 +1,15 @@
+[package]
+name = "tokenless-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "tokenless 内核：分类 → 策略 → 分级压缩 → 守卫 → 净收益门控"
+
+[dependencies]
+tokenless-proto = { path = "../proto" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+flate2.workspace = true
+sha2.workspace = true
+regex = "1"
