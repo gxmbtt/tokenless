@@ -2,3 +2,5 @@
 /tokenless
 *.tokenless.bak
 .tokenless-tmp-*
+# 全局 ignore 里有 *.log，会漏掉这个黄金样本；显式取反保证能提交。
+!fixtures/log/app.log

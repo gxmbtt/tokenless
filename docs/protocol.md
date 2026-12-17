@@ -52,7 +52,7 @@
 | 宿主 | 工具名 | 入参 | 结果 | 会话 |
 |---|---|---|---|---|
 | Claude Code / Qoder | `tool_name` | `tool_input` | `tool_response`（`{stdout,stderr}` / `{content:[{type:text,text}]}` / 字符串） | `session_id` |
-| OpenCode | `tool` | `args` | `output` | `sessionID` |
+| OpenCode | `tool` | `args` | `output` | `sessionID` / `sessionId` / `session_id` |
 | dsh | `tool` | `input` | `result`/`content` | `sessionId` |
 | 通用 | `tool` / `tool_name` | `input` | `result` / `output` / `response` | `session_id` |
 
@@ -94,13 +94,14 @@
 
 | 宿主 | 写回格式 |
 |---|---|
-| Claude Code / Qoder / OpenClaw | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":"…"}}` |
+| Claude Code / Qoder | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":"…"}}` |
 | dsh / OpenCode / generic | 协议 v1 响应原样（`--protocol v1`） |
 | Codex / ZCode / WorkBuddy / Qwen Code | 不输出（无输出改写能力，只做影子统计） |
 
 失败语义：
 
-* 输入不是 JSON 对象 → stdout 为空，stderr 一行提示，进程 **exit 0**
+* 输入不是 JSON 对象 → stdout 为空，进程 **exit 0**；默认静默，
+  `fail_open.enabled=false` 时才写一行 stderr 便于排查
 * 内核 panic → `catch_unwind` 捕获，stdout 为空，exit 0
 * 宿主不支持替换 → stdout 为空（绝不输出半成品）
 
@@ -113,10 +114,18 @@
 facts: failed=3 · passed=837 · files=a.py:42 · ids=7f3a2b1 · errors=AssertionError: …
 ```
 
-* 标记 ≤ 40 token；带 `errors=` 时放宽（准确率优先）。
-* `facts` 只在必要时出现：分类计数、被省略区域的文件位置、标识符（最多 24 个）、错误行（最多 20 条）。
-* 没有 stash（`stash.enabled=false` 或写入失败）时，标记形态为
+* `facts` 有独立字符预算 **≤ 900 字符**（约 200~250 token），不会因为“标记超过 40 token”而整体丢弃。
+* `facts` 覆盖：分类计数、被省略区域的文件位置（≤ 8）、标识符（≤ 24）、错误行（≤ 3）、采样说明
+  （`last_test=` / `tests=` / `omitted=` / 截断说明）。
+* 没有 stash（`stash.enabled=false` 或写入失败，例如 >4MB）时，标记形态为
   `[tokenless] <class> exit=N k/t lines · saved=X% (stash disabled)`，且压缩级别被限制为 L1。
+* **JSON 类别**不追加标记行：恢复信息注入正文，保证整段输出仍是合法 JSON。
+  数组会在末尾 patch `{"_tokenless_omitted":N,"_tokenless_retrieve":"…","_tokenless_facts":"…"}`；
+  对象在最后一个 `}` 前插入 `_tokenless: {retrieve, facts}`。
+* **>1MB 截断**：输出首行是
+  `[tokenless] input truncated: <total>B total, analyzed first/last of 1048576B; middle recoverable: tokenless retrieve`
+  或 `middle NOT recoverable (stash disabled or too large)`；JSON 类别改为 `_tokenless_truncated: true`。
+  统计里的 `tokens_before` 只按**实际分析的头尾部分**估算（不按完整原文虚报节省），并带 `truncated=true`。
 
 ---
 
@@ -158,10 +167,12 @@ tokenless mcp -- <上游命令...>
 
 只做「展示字段裁剪」：
 
-* 删除：`title`、`icons`、`examples`、`inputSchema.$schema/$id/$comment/title/default/examples/additionalProperties/deprecated/nullable/readOnly/writeOnly/$defs/definitions`
+* 删除：仅展示字段 `title`、`icons`、`examples`、`$schema`、`$id`、`$comment`
 * 描述：工具描述 ≤ 200 字符，schema 字段描述 ≤ 100 字符（在句末截断）
-* 保留：`name`、`type`、`enum`、`required`、`properties`、`items`、`anyOf/oneOf/allOf`
-* 守卫：若裁剪后 `required` 不是 `properties` 的子集，**该工具退回原 schema**
+* 保留：`name`、`type`、`enum`、`required`、`properties`、`items`、`anyOf/oneOf/allOf`、
+  `additionalProperties`、`default`、`$defs`、`definitions`
+* 守卫：`required` 不是 `properties` 子集 → 退回原 schema；存在 `$ref` 但 `$defs`/`definitions`
+  已被删除 → 也退回原 schema（绝不留下悬空引用）
 * 注入 `tokenless_retrieve` 工具（若上游已有同名工具则不重复注入）
 
 ### 5.3 `tools/call`

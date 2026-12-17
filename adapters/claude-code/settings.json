@@ -1,5 +1,5 @@
 {
-  "//": "tokenless：Claude Code PostToolUse 输出改写（主路径）+ MCP 兜底。合并进 ~/.claude/settings.json。",
+  "//": "tokenless：Claude Code PostToolUse 输出改写（主路径）。合并进 ~/.claude/settings.json。MCP 兜底不在这里，见 adapters/claude-code/mcp.json（写入 ~/.claude.json）。",
   "hooks": {
     "PostToolUse": [
       {
@@ -13,11 +13,5 @@
         ]
       }
     ]
-  },
-  "mcpServers": {
-    "tokenless": {
-      "command": "tokenless",
-      "args": ["mcp", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
-    }
   }
 }

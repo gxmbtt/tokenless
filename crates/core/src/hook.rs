@@ -10,6 +10,9 @@ use crate::hosts;
 use crate::types::CLASS_FILE_READ;
 use tokenless_proto::{Request, Response, ResultPayload, ACTION_REPLACE, VERSION};
 
+/// 只有 v1 是已知版本；其它版本一律 pass（协议文档承诺）。
+const VERSION_MISMATCH: &str = "unsupported protocol version";
+
 /// 适配器输出。
 #[derive(Debug, Default)]
 pub struct HookResult {
@@ -32,10 +35,30 @@ pub fn run(eng: &Engine, host_name: &str, event: &str, protocol: &str, stdin: &[
     let mut req = match parse_request(&host_name, event, stdin) {
         Ok(r) => r,
         Err(e) => {
+            // 未知协议版本必须放行（文档承诺），且对 v1 通道要显式回一个 pass。
+            if e == VERSION_MISMATCH {
+                let out = if protocol == "v1"
+                    || matches!(host_name.as_str(), "dsh" | "opencode" | "generic")
+                {
+                    Response::pass().encode()
+                } else {
+                    Vec::new()
+                };
+                return HookResult {
+                    stdout: out,
+                    stderr: String::new(),
+                };
+            }
+            // fail_open.enabled=false 时把原因打出来，便于排查；默认静默放行。
+            let stderr = if eng.cfg.fail_open.enabled {
+                String::new()
+            } else {
+                format!("tokenless: bad hook payload: {e}")
+            };
             return HookResult {
                 stdout: Vec::new(),
-                stderr: format!("tokenless: bad hook payload: {e}"),
-            }
+                stderr,
+            };
         }
     };
     if req.event.is_empty() {
@@ -87,11 +110,15 @@ fn parse_request(host_name: &str, event: &str, stdin: &[u8]) -> Result<Request, 
     };
     // 已是协议 v1 形态（dsh 插件直连、--protocol v1 复用）。
     if map.contains_key("v") && map.contains_key("result") {
-        if let Some(mut req) = tokenless_proto::parse(trimmed.as_bytes()) {
-            if req.host.is_empty() {
-                req.host = host_name.to_string();
+        match tokenless_proto::parse(trimmed.as_bytes()) {
+            Some(mut req) => {
+                if req.host.is_empty() {
+                    req.host = host_name.to_string();
+                }
+                return Ok(req);
             }
-            return Ok(req);
+            // 版本不匹配：不许回落到宿主字段映射，否则未来版本会被错误压缩。
+            None => return Err(VERSION_MISMATCH.to_string()),
         }
     }
     let mut req = Request {
@@ -103,7 +130,13 @@ fn parse_request(host_name: &str, event: &str, stdin: &[u8]) -> Result<Request, 
         )),
         session_id: pick_string(
             &map,
-            &["session_id", "sessionId", "conversation_id", "conversationId"],
+            &[
+                "session_id",
+                "sessionId",
+                "sessionID",
+                "conversation_id",
+                "conversationId",
+            ],
         ),
         tool: pick_string(&map, &["tool_name", "toolName", "tool"]),
         cwd: pick_string(
@@ -369,6 +402,23 @@ mod tests {
         let eng = engine();
         let res = run(&eng, "claude-code", "post-tool", "host", b"{not json");
         assert!(res.stdout.is_empty());
-        assert!(!res.stderr.is_empty());
+        // 默认 fail_open：坏 payload 静默放行，不能把宿主日志刷满。
+        assert!(res.stderr.is_empty());
+    }
+
+    #[test]
+    fn bad_json_reports_when_fail_open_disabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "tl-hook-strict-{}-{}",
+            std::process::id(),
+            crate::timeutil::now_millis()
+        ));
+        std::env::set_var("TOKENLESS_HOME", dir);
+        let mut cfg = Config::default();
+        cfg.fail_open.enabled = false;
+        let eng = Engine::new(cfg);
+        let res = run(&eng, "claude-code", "post-tool", "host", b"{not json");
+        assert!(res.stdout.is_empty());
+        assert!(!res.stderr.is_empty(), "关闭 fail_open 时要给出诊断");
     }
 }

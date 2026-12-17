@@ -17,7 +17,7 @@
 # 1) 构建（见第 7 节：Rust 工具链安装）
 scripts/build.sh                # → ./tokenless（x86_64-unknown-linux-musl 静态单文件）
 
-# 2) 自测（22 项端到端检查：分类/压缩/守卫/宿主/MCP/安装器/性能）
+# 2) 自测（29 项端到端检查：分类/压缩/守卫/宿主/MCP/安装器/截断/性能）
 ./tokenless selftest --verbose
 
 # 3) 探测本机宿主能力
@@ -44,7 +44,7 @@ tokenless mcp -- npx -y @modelcontextprotocol/server-filesystem /repo
 
 | 路径 | 适用宿主 | 命令 | 说明 |
 |---|---|---|---|
-| A. 输出改写（主） | Claude Code / Qoder / OpenClaw / OpenCode / dsh | `tokenless install --host <h>` | 宿主在读完结果前把 `updatedToolOutput` 换成压缩版 |
+| A. 输出改写（主） | Claude Code / Qoder / OpenCode / dsh | `tokenless install --host <h>` | 宿主在读完结果前替换工具输出；dsh 走 waterfall 插件（`await next()` + `PostToolDecision{kind:'accept',content}`） |
 | B. MCP 代理（兜底） | 全部 MCP 宿主（Codex / ZCode / WorkBuddy / Qwen Code …） | `tokenless install --host <h> --upstream "<upstream MCP 命令>"` | 压缩 `tools/list` schema 与工具返回；注入 `tokenless_retrieve` |
 | C. 显式包装 | 任意宿主/脚本 | `tokenless run -- <cmd>` | 模型或脚本主动调用，不依赖宿主 hook |
 
@@ -54,12 +54,12 @@ tokenless mcp -- npx -y @modelcontextprotocol/server-filesystem /repo
 |---|---|---|---|---|---|
 | Claude Code | ✅ | ✅ | ✅ | A + B | `updatedToolOutput` 需 2.1.121+；hook 失败默认放行（我们始终 exit 0） |
 | Qoder CLI | ✅ | ✅ | ✅ | A + B | 用户/项目/项目本地三层配置合并 |
-| DeepSeek Harness (dsh) | ✅ | ⚠️ | ✅ | A（原生插件） | Node ≥ 24.9；升级会有破坏性变更，需锁版本 |
+| DeepSeek Harness (dsh) | ✅ | ⚠️ | ✅ | A + B | 插件必须 `await next()` 并返回 `PostToolDecision`；`install --upstream` 会同时写 `~/.dsh/mcp.json` 兜底 |
 | OpenCode | ✅ | ✅ | ✅ | A + B | MCP 工具调用不触发插件 hook，MCP 侧需走 B |
 | Codex CLI | ❌ | ❌ | ✅ | B（唯一承诺） | `PostToolUse` 只能观察，不能替换输出 |
 | ZCode (Z.ai) | ❌ | ✅ | ✅ | B（+ 可选命令改写） | `PostToolUse` 明确不能替换工具输出 |
 | WorkBuddy | ❌（未证实） | ❌ | ✅ | B | MCP 是确定可用面 |
-| OpenClaw | ✅ | ⚠️ | ✅ | A + B | 能力随版本变化，按 `doctor` 结果降级 |
+| OpenClaw | ❌ | ❌ | ✅ | B（唯一承诺） | 配置是 `~/.openclaw/openclaw.json`；没有 Claude 风格 `PostToolUse` command hook |
 | Qwen Code | ❌ | ✅ | ✅ | B | 当前宿主不可替换输出 |
 
 逐宿主的配置文件、验证方法、限制细节见 [docs/hosts.md](docs/hosts.md)。
@@ -85,7 +85,7 @@ tokenless mcp -- npx -y @modelcontextprotocol/server-filesystem /repo
 * **可逆**：原文按内容哈希存入 gzip stash（默认 24h / 4MB / 0600），标记里的 ID 可 `retrieve`
 * **重跑保护**：同一会话内同一条命令在最近 3 次内被压缩过 → 本次放行，避免模型反复执行
 
-压缩后的结果长这样（标记本身 ≤ 40 token，带错误时放宽）：
+压缩后的结果长这样（facts 有独立字符预算 ≤ 900，不再因为“超过 40 token”整体丢弃）：
 
 ```
 ... 压缩后的正文 ...
@@ -101,13 +101,18 @@ facts: failed=3 · passed=837 · files=tests/test_auth.py:42, tests/test_billing
 
 | 约束 | 做法 | 实测（本仓库自测环境） |
 |---|---|---|
-| 不掉速 | 单进程、无网络、无模型；零正则快速路径；1MB 硬闸门；50ms 硬超时后放行 | 1MB 输入内核 **p50 5.3ms / p99 5.8ms**；含 stash 落盘与统计 **p50 12~16ms / p99 ≤ 17ms** |
+| 不掉速 | 单进程、无网络、无模型；手工字节扫描替代逐行正则；compress/guard 内部检查 deadline；1MB 硬闸门；50ms 硬超时真中断 | 真实形态 1MB pytest：内核 **p50 5.9ms / p99 6.1ms**；含 stash 落盘与统计 **p50 12.8ms / p99 15.2ms** |
 | 不掉准确率 | 只做可逆省略；错误行校验；JSON 合法性校验；文件读取直通；净收益门控 | 11 个黄金样本错误行 100% 保留；二次压缩放行（幂等） |
 | 不干扰会话 | hook 永远 `exit 0`；`catch_unwind`；解析失败/未知协议版本一律 pass | `protocol:bad_json`、`protocol:future_version` 均通过 |
-| MCP schema 也省 | `tools/list` 只删展示字段，`required` 不合法则退回原 schema | 自测 echo server：`tools/list` 2160B → 957B（**-55.7%**），仍注入 `tokenless_retrieve` |
+| MCP schema 也省 | `tools/list` 只删展示字段；`required` 不合法或 `$ref` 失去 `$defs` 则退回原 schema | 自测 echo server：`tools/list` 5220B → 1969B（**-62.3%**），仍注入 `tokenless_retrieve` |
 | 可回滚 | `TOKENLESS_DISABLE=1` 全局关闭；`--shadow` 只记账不改写；`uninstall` 只删自己的条目 | `install --dry-run` 不写文件；卸载后无残留 |
 
-度量方法与 A/B 方案见 [docs/eval.md](docs/eval.md)。
+度量方法与 A/B 方案见 [docs/eval.md](docs/eval.md)；仓库内脚本：
+
+```bash
+python3 eval/pinhole.py --bin target/release/tokenless   # 200 题针孔（visible/retrieve）
+python3 eval/ab.py --tasks eval/tasks.example.jsonl --agent-cmd '...'  # 任务级 A/B
+```
 
 ---
 

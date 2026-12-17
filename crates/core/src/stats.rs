@@ -56,6 +56,12 @@ pub struct Record {
     pub tag: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub shadow: bool,
+    /// 输入是否被 1MB 硬闸门截断（统计口径：tb/ta 只针对实际处理的部分）。
+    #[serde(default, rename = "trunc", skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// 原始输入字节数（截断时用于说明规模）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes: usize,
 }
 
 fn is_zero(n: &usize) -> bool {

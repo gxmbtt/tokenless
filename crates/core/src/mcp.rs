@@ -343,22 +343,9 @@ fn compress_tool(tool: &Map<String, Value>) -> Value {
 }
 
 fn schema_dropped(key: &str) -> bool {
-    matches!(
-        key,
-        "$schema"
-            | "$id"
-            | "$comment"
-            | "title"
-            | "default"
-            | "examples"
-            | "additionalProperties"
-            | "deprecated"
-            | "nullable"
-            | "readOnly"
-            | "writeOnly"
-            | "$defs"
-            | "definitions"
-    )
+    // 只删纯展示字段。`$defs`/`definitions`/`additionalProperties`/`default`
+    // 都有语义：删了会造成 `$ref` 悬空或参数约束变化（独立测试报告 P2-2）。
+    matches!(key, "$schema" | "$id" | "$comment" | "title" | "examples")
 }
 
 fn compress_schema(v: &Value, depth: usize) -> Value {
@@ -401,7 +388,7 @@ fn compress_schema(v: &Value, depth: usize) -> Value {
                     }
                 }
             }
-            // 守卫：required 必须仍然是 properties 的子集，否则退回原 schema。
+            // 守卫：required 必须是 properties 的子集，否则退回原 schema。
             if let Some(Value::Array(req)) = out.get("required") {
                 let props = out.get("properties").and_then(|v| v.as_object());
                 for r in req {
@@ -414,6 +401,14 @@ fn compress_schema(v: &Value, depth: usize) -> Value {
                         return v.clone();
                     }
                 }
+            }
+            // 守卫：有 $ref 就必须仍能找到 $defs/definitions，否则引用会悬空。
+            let rendered = Value::Object(out.clone()).to_string();
+            if rendered.contains("$ref")
+                && !rendered.contains("$defs")
+                && !rendered.contains("definitions")
+            {
+                return v.clone();
             }
             Value::Object(out)
         }
@@ -489,6 +484,14 @@ fn compress_call_result(engine: &Engine, tool: &str, raw: &Value) -> Option<Valu
         return None;
     }
     let mut result = obj.get("result")?.clone();
+    // 宿主标记为错误的结果不改写：错误信息本身就是模型最需要逐字读的内容。
+    if result
+        .get("isError")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
     let content = result.as_object_mut()?.get_mut("content")?.as_array_mut()?;
     let mut changed = false;
     for item in content.iter_mut() {
@@ -639,6 +642,29 @@ pub fn serve_echo<R: Read, W: Write>(input: R, output: W) -> io::Result<()> {
                         "name": "big_json",
                         "description": "返回一个包含 200 条记录的对象数组。",
                         "inputSchema": {"type": "object", "properties": {}}
+                    },
+                    {
+                        "name": "ref_tool",
+                        "description": "带 $defs/$ref 的 schema，用于验证 $ref 不会悬空。",
+                        "inputSchema": {
+                            "$schema": "http://json-schema.org/draft-07/schema#",
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {"item": {"$ref": "#/$defs/Item"}},
+                            "required": ["item"],
+                            "$defs": {
+                                "Item": {
+                                    "type": "object",
+                                    "properties": {"id": {"type": "integer", "default": 1}},
+                                    "required": ["id"]
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "err_tool",
+                        "description": "返回 isError=true 的结果，必须原样透传。",
+                        "inputSchema": {"type": "object", "properties": {}}
                     }
                 ]}
             }),
@@ -648,9 +674,22 @@ pub fn serve_echo<R: Read, W: Write>(input: R, output: W) -> io::Result<()> {
                     .and_then(|p| p.get("name"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                if name == "err_tool" {
+                    let err = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{"type": "text", "text": echo_test_log()}]
+                        }
+                    });
+                    write_reply(&mut writer, &reader, &err)?;
+                    continue;
+                }
                 let text = match name {
                     "big_log" => echo_test_log(),
                     "big_json" => echo_json(),
+                    "ref_tool" => "ok".to_string(),
                     other => {
                         let err = json!({
                             "jsonrpc": "2.0",

@@ -70,7 +70,8 @@ pub struct Store {
     pub dir: PathBuf,
     pub ttl: i64,
     pub max_bytes: u64,
-    protect: Vec<Regex>,
+    /// 所有保护模式合成一条正则：8 条正则会在大输入上扫 8 遍。
+    protect: Option<Regex>,
 }
 
 impl Store {
@@ -78,21 +79,24 @@ impl Store {
     pub fn new(dir: PathBuf, ttl_secs: i64, max_bytes: u64, protect_patterns: &[String]) -> Self {
         let ttl = if ttl_secs <= 0 { 86_400 } else { ttl_secs };
         let max_bytes = if max_bytes == 0 { 4 << 20 } else { max_bytes };
-        let mut protect = Vec::new();
+        let mut names: Vec<String> = Vec::new();
         for p in protect_patterns {
             let p = p.trim();
-            if p.is_empty() {
-                continue;
-            }
-            // 只脱敏“键 = 值”形态，避免把正文里的普通单词删掉。
-            let pat = format!(
-                r#"(?i)({}\s*[:=]\s*)("?[^\s"]{{3,}}("?))"#,
-                regex::escape(p)
-            );
-            if let Ok(re) = Regex::new(&pat) {
-                protect.push(re);
+            if !p.is_empty() {
+                names.push(regex::escape(p));
             }
         }
+        // 只脱敏“键 = 值”形态，避免把正文里的普通单词删掉。
+        // 合成一条正则后，热路径只扫一遍。
+        let protect = if names.is_empty() {
+            None
+        } else {
+            Regex::new(&format!(
+                r#"(?i)((?:{})\s*[:=]\s*)("?[^\s"]{{3,}}("?))"#,
+                names.join("|")
+            ))
+            .ok()
+        };
         Self {
             dir,
             ttl,
@@ -123,7 +127,7 @@ impl Store {
         }
         let mut masked = false;
         let mut payload = text.to_string();
-        for re in &self.protect {
+        if let Some(re) = &self.protect {
             if re.is_match(&payload) {
                 payload = re.replace_all(&payload, "${1}***").into_owned();
                 masked = true;

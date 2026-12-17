@@ -157,8 +157,20 @@ pub struct Meta {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub shadow: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes_total: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// 内核唯一输出。
@@ -197,7 +209,7 @@ impl Response {
 /// 解析请求；未知版本返回 None（调用方应 pass）。
 pub fn parse(bytes: &[u8]) -> Option<Request> {
     let req: Request = serde_json::from_slice(bytes).ok()?;
-    if req.v != 0 && req.v != VERSION {
+    if req.v != VERSION {
         return None;
     }
     Some(req)

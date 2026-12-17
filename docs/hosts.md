@@ -9,9 +9,9 @@
 |---|---|---|
 | Claude Code | PostToolUse 输出改写 | `tokenless install --host claude-code` |
 | Qoder CLI | PostToolUse 输出改写 | `tokenless install --host qoder` |
-| DeepSeek Harness | 原生插件 post-execute | `tokenless install --host dsh` |
+| DeepSeek Harness | 原生插件 post-execute + MCP 兜底 | `tokenless install --host dsh --upstream "<上游>"` |
 | OpenCode | 插件 `tool.execute.after` | `tokenless install --host opencode` |
-| OpenClaw | hook 输出改写 | `tokenless install --host openclaw` |
+| OpenClaw | **只能** MCP 代理（写 `openclaw.json`） | `tokenless install --host openclaw --upstream "<上游>"` |
 | Codex CLI | **只能** MCP 代理 | `tokenless install --host codex --upstream "<上游>"` |
 | ZCode | MCP 代理 | `tokenless install --host zcode --upstream "<上游>"` |
 | WorkBuddy | MCP 代理 | `tokenless install --host workbuddy --upstream "<上游>"` |
@@ -51,6 +51,8 @@ tokenless install --host claude-code
 ```
 
 * `hookEventName` 必须存在，否则宿主忽略。
+* MCP 兜底不写 `settings.json`：Claude Code 的 MCP server 在 `~/.claude.json`（或项目 `.mcp.json`），
+  用 `tokenless install --host claude-code --upstream "<上游>"` 会自动写到 `~/.claude.json`。
 * 验证：`TOKENLESS_HOME=/tmp/tl cat <<'EOF' | tokenless hook --host claude-code --event post-tool`
 
 ```bash
@@ -78,18 +80,22 @@ tokenless install --host qoder --config-path .qoder/settings.json   # 项目级
 
 ## 3. DeepSeek Harness (dsh)
 
-**能力**：原生 Cordis 插件 `tools/post-execute` 可以替换结果内容——这是等价于 PostToolUse 的**主路径**。
+**能力**：原生 Cordis 插件 `tools/post-execute` 是 **waterfall**：
+`(exec, result, next) => PostToolDecision`。插件必须 `await next()` 后再决定，
+返回 `{kind:'accept', content: ContentBlock[]}`，只替换 text 块。
 
 ```bash
-tokenless install --host dsh
+tokenless install --host dsh --upstream "npx -y <你的 MCP server>"
 # 解压插件到 $TOKENLESS_HOME/adapters/dsh（默认 ~/.local/share/tokenless/adapters/dsh）
+# 同时写 ~/.dsh/mcp.json 的 mcpServers.tokenless 作为插件失效时的兜底
 
 dsh plugin --profile default add link:$HOME/.local/share/tokenless/adapters/dsh
 dsh --profile default
 ```
 
 插件做的事只有一件：把 `{tool, input, result}` 交给
-`tokenless hook --host dsh --event post-tool --protocol v1`，把返回的 `output` 写回 `result.content`。
+`tokenless hook --host dsh --event post-tool --protocol v1`，把返回的 `output`
+写回第一个 text 块；`result.content` 是数组时不再 `JSON.stringify`。
 
 * Node ≥ 24.9。
 * 验证：`dsh --profile default` 跑一个 `pytest`，然后 `tokenless stats summary`。
@@ -166,11 +172,12 @@ tokenless install --host workbuddy --upstream "npx -y @modelcontextprotocol/serv
 ## 8. OpenClaw / Qwen Code
 
 ```bash
-tokenless install --host openclaw            # hook 输出改写（成功与否按版本）
-tokenless install --host qwencode --upstream "<上游>"   # 只能 MCP
+tokenless install --host openclaw --upstream "<上游>"    # 只写 ~/.openclaw/openclaw.json 的 mcpServers
+tokenless install --host qwencode --upstream "<上游>"    # 只能 MCP
 ```
 
-* OpenClaw 无 schema 能力，因此 MCP 侧只压缩结果、不压缩 tools/list 的 schema。
+* OpenClaw 的真实配置是 `~/.openclaw/openclaw.json`；hook 走插件 `tool_result_persist`，
+  **没有** Claude 风格的 `PostToolUse` command hook，因此只承诺 MCP。
 * Qwen Code 当前宿主不可替换输出，扩展能力受限，只走 MCP。
 
 ---

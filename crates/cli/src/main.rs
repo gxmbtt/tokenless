@@ -203,12 +203,18 @@ fn cmd_hook(args: &[String]) -> i32 {
 
     let (eng, mut cfg) = load_engine(&p.str_or("config", ""), &p.str_or("home", ""));
     let mut eng = eng;
-    if p.has("shadow") {
+    // `--shadow` / `--dry-run` 必须重建内核：只改局部 cfg 不会影响已装配的 Engine，
+    // 旧实现因此让 `--shadow` 变成 no-op（仍然改写输出）。
+    let shadow_flag = p.has("shadow");
+    let dry_run = p.has("dry-run");
+    if shadow_flag {
         cfg.general.shadow = true;
     }
-    if p.has("dry-run") {
+    if dry_run {
         cfg.stats.enabled = false;
         cfg.stash.enabled = false;
+    }
+    if shadow_flag || dry_run {
         eng = Engine::new(cfg.clone());
     }
     let host = p.str_or("host", "generic");
@@ -364,10 +370,9 @@ fn cmd_retrieve(args: &[String]) -> i32 {
                 print_json(&json!({"entry": entry, "bytes": text.len()}));
                 return 0;
             }
+            // 逐字取回：不额外补换行（旧实现会多 1 字节，和 MCP 路径不一致）。
             print!("{text}");
-            if !text.ends_with('\n') {
-                println!();
-            }
+            let _ = std::io::stdout().flush();
             0
         }
         Err(e) => {
@@ -610,6 +615,7 @@ fn install_options(p: &Parsed, with_upstream: bool) -> install::Options {
             String::new()
         },
         config_path: p.str_or("config-path", ""),
+        mcp_config_path: p.str_or("mcp-config-path", ""),
         dry_run: p.has("dry-run"),
         profile: p.str_or("profile", ""),
     }
@@ -618,7 +624,9 @@ fn install_options(p: &Parsed, with_upstream: bool) -> install::Options {
 fn cmd_install(args: &[String]) -> i32 {
     let p = parse_args(args);
     if p.str_or("host", "").is_empty() {
-        eprintln!("用法: tokenless install --host <host> [--dry-run] [--upstream \"...\"]");
+        eprintln!(
+            "用法: tokenless install --host <host> [--dry-run] [--upstream \"...\"] [--config-path <文件>] [--mcp-config-path <文件>]"
+        );
         return 2;
     }
     let opt = install_options(&p, true);

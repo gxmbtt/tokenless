@@ -1,0 +1,3 @@
+{"id":"pytest-failure","prompt":"跑 pytest 并告诉我失败的测试名、文件名与行号；不要修改代码。","cwd":".","check":"true"}
+{"id":"build-log","prompt":"跑构建并总结失败原因；如果有 warning，列出前三条。","cwd":".","check":"true"}
+{"id":"json-shape","prompt":"读取大 JSON 输出，回答第 33 条记录的 id 与 sha 是否存在。","cwd":".","check":"true"}

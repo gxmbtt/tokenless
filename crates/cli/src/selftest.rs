@@ -107,6 +107,7 @@ pub fn run(exe: &str) -> Report {
     run_edge_cases(&mut rep, &eng);
     run_host_shapes(&mut rep, &cfg);
     run_mcp_case(&mut rep, exe);
+    run_cli_retrieve_case(&mut rep, exe);
     run_install_case(&mut rep, &tmp);
     run_perf_case(&mut rep);
 
@@ -154,8 +155,17 @@ fn run_fixtures(rep: &mut Report, cfg: &Config) {
         if resp.action == ACTION_REPLACE {
             let out = resp.output.clone().unwrap_or_default();
             let meta = resp.meta.clone().unwrap_or_default();
-            if !out.contains("[tokenless") {
+            // JSON 用 `_tokenless_retrieve` 注入正文（保证整段仍是合法 JSON），
+            // 其它类别用 `[tokenless:ID]` 标记行；两者都算恢复入口。
+            if !(out.contains("[tokenless") || out.contains("_tokenless")) {
                 rep.add(&format!("marker:{}", fx.name), false, "替换结果缺少恢复标记");
+            }
+            if fx.class == CLASS_JSON && serde_json::from_str::<serde_json::Value>(&out).is_err() {
+                rep.add(
+                    &format!("json_valid:{}", fx.name),
+                    false,
+                    "JSON 替换结果必须是可直接解析的合法 JSON",
+                );
             }
             rep.savings.push(Saving {
                 fixture: fx.name.to_string(),
@@ -342,6 +352,100 @@ fn run_edge_cases(rep: &mut Report, eng: &Engine) {
         !future.stdout.is_empty() && text.contains("\"pass\""),
         "未知协议版本必须 pass",
     );
+
+    // 7) 中文错误行必须可见（旧实现只认英文关键词）。
+    let mut cjk = String::new();
+    for i in 0..400 {
+        cjk.push_str(&format!("2026-12-17 10:00:00 信息 处理中 状态正常 步骤{i}\n"));
+    }
+    cjk.push_str("[错误] 模块未找到，构建失败：文件 db/schema.sql:214，工单 #9001\n");
+    let cjk_req = Request {
+        v: VERSION,
+        host: "selftest".to_string(),
+        event: "post-tool".to_string(),
+        tool: "Bash".to_string(),
+        input: Some(serde_json::json!({"command": "make build"})),
+        session_id: "cjk-error".to_string(),
+        result: ResultPayload {
+            text: cjk,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cjk_resp = eng.process(&cjk_req, "hook");
+    let cjk_out = cjk_resp.output.unwrap_or_default();
+    rep.add(
+        "guard:chinese-error",
+        cjk_resp.action == ACTION_REPLACE && cjk_out.contains("模块未找到"),
+        "中文错误行必须出现在可见输出里",
+    );
+
+    // 8) --shadow / shadow 模式只记账不改写。
+    let mut big = String::new();
+    for i in 0..2000 {
+        big.push_str(&format!("tests/test_mod.py::test_{i} PASSED [ 50%]\n"));
+    }
+    let shadow_req = Request {
+        v: VERSION,
+        host: "selftest".to_string(),
+        event: "post-tool".to_string(),
+        tool: "Bash".to_string(),
+        input: Some(serde_json::json!({"command": "pytest -q"})),
+        session_id: "shadow".to_string(),
+        result: ResultPayload {
+            text: big,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let shadow_resp = eng.process(&shadow_req, "shadow");
+    rep.add(
+        "shadow:no-rewrite",
+        shadow_resp.action == ACTION_PASS && shadow_resp.output.is_none(),
+        "shadow 模式必须 pass 且不改写输出",
+    );
+
+    // 9) >1MB 截断要在可见输出里明示，不能静默丢掉中段。
+    let mut huge = String::new();
+    while huge.len() < 2 << 20 {
+        huge.push_str("tests/test_mod.py::test_pad PASSED [ 99%]\n");
+    }
+    huge.push_str("E   RuntimeError: middle-error-marker ticket #9001\n");
+    while huge.len() < (2 << 20) + 1000 {
+        huge.push_str("tests/test_mod.py::test_pad2 PASSED [ 99%]\n");
+    }
+    let huge_req = Request {
+        v: VERSION,
+        host: "selftest".to_string(),
+        event: "post-tool".to_string(),
+        tool: "Bash".to_string(),
+        input: Some(serde_json::json!({"command": "pytest -q"})),
+        session_id: "huge".to_string(),
+        result: ResultPayload {
+            text: huge,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let huge_resp = eng.process(&huge_req, "hook");
+    let huge_out = huge_resp.output.unwrap_or_default();
+    rep.add(
+        "truncate:banner",
+        huge_resp.action == ACTION_REPLACE && huge_out.contains("input truncated"),
+        ">1MB 截断必须在输出首行可见提示",
+    );
+
+    // 10) 早退 pass 也要写 stats（否则监控看不到最坏情况）。
+    let stats_ok = eng
+        .stats
+        .as_ref()
+        .and_then(|s| s.records().ok())
+        .map(|rs| {
+            rs.iter()
+                .any(|r| r.session == "small" && r.action == ACTION_PASS)
+        })
+        .unwrap_or(false);
+    rep.add("stats:early-pass", stats_ok, "早退 pass 必须记录 stats");
 }
 
 fn run_host_shapes(rep: &mut Report, cfg: &Config) {
@@ -499,6 +603,17 @@ fn run_mcp_case(rep: &mut Report, exe: &str) {
         digest.contains("tokenless_retrieve"),
         digest,
     );
+    // $ref 不能悬空：删展示字段可以，但 $defs/definitions 必须保留。
+    let ref_ok = list["result"]["tools"]
+        .as_array()
+        .and_then(|ts| ts.iter().find(|t| t["name"] == "ref_tool"))
+        .map(|t| {
+            let schema = &t["inputSchema"];
+            schema["properties"]["item"]["$ref"] == "#/$defs/Item"
+                && schema["$defs"]["Item"]["type"] == "object"
+        })
+        .unwrap_or(false);
+    rep.add("mcp:ref-schema", ref_ok, "$ref 与 $defs 必须同时保留");
 
     if let Err(e) = c.send(serde_json::json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -570,6 +685,25 @@ fn run_mcp_case(rep: &mut Report, exe: &str) {
             format!("JSON 压缩后仍是合法 JSON（{} 字符）", json_text.len()),
         );
     }
+
+    // isError=true 的错误结果必须原样透传，不能压缩改写。
+    if c.send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {"name": "err_tool", "arguments": {}}
+    }))
+    .is_ok()
+    {
+        if let Ok(v) = c.recv() {
+            let err_text = first_text(&v).unwrap_or_default();
+            rep.add(
+                "mcp:is-error",
+                v["result"]["isError"] == true
+                    && err_text.len() > 10_000
+                    && !err_text.contains("[tokenless"),
+                "isError=true 的结果必须原样透传",
+            );
+        }
+    }
 }
 
 fn digest_tools(resp: &serde_json::Value) -> String {
@@ -601,6 +735,33 @@ fn find_stash_id(text: &str) -> Option<String> {
         rest = tail;
     }
     None
+}
+
+// ---- CLI retrieve 字节一致 ----
+
+fn run_cli_retrieve_case(rep: &mut Report, exe: &str) {
+    if exe.is_empty() {
+        rep.add("retrieve:exact", false, "无法定位自身可执行文件");
+        return;
+    }
+    let eng = Engine::new(Config::default());
+    let Some(store) = &eng.stash else {
+        rep.add("retrieve:exact", false, "stash 未启用");
+        return;
+    };
+    let text = "retrieve-exact 中文 ✓ 末行没有换行";
+    let Ok(entry) = store.put(text, "log", "Bash", "selftest", "retrieve") else {
+        rep.add("retrieve:exact", false, "stash 写入失败");
+        return;
+    };
+    match Command::new(exe).args(["retrieve", &entry.id]).output() {
+        Ok(out) => rep.add(
+            "retrieve:exact",
+            out.stdout == text.as_bytes(),
+            format!("CLI retrieve 必须逐字返回（{} 字节）", out.stdout.len()),
+        ),
+        Err(e) => rep.add("retrieve:exact", false, e.to_string()),
+    }
 }
 
 // ---- 安装器 ----
@@ -657,14 +818,25 @@ fn run_install_case(rep: &mut Report, tmp: &std::path::Path) {
 // ---- 性能 ----
 
 fn run_perf_case(rep: &mut Report) {
-    let Some(fx) = assets::FIXTURES.iter().find(|f| f.class == CLASS_TEST) else {
+    if !assets::FIXTURES.iter().any(|f| f.class == CLASS_TEST) {
         rep.add("perf", false, "缺少性能样本");
         return;
-    };
+    }
     let size = 1usize << 20;
-    let mut text = String::with_capacity(size + fx.text.len());
+    // 用“真实形态”的 1MB pytest：3000 条用例名 + 中段错误 + 尾部汇总。
+    // 只拿小 fixture 反复拼接会低估测试名/进度的规模，测不出真实 p99。
+    let mut text = String::with_capacity(size + 1024);
+    text.push_str("============================= test session starts ==============================\n");
+    for i in 0..3000 {
+        text.push_str(&format!(
+            "tests/test_mod.py::test_case_{i:05} PASSED [{:3}%]\n",
+            i / 30
+        ));
+    }
+    text.push_str("E   RuntimeError: migration failed at db/schema.sql:214 ticket #9001\n");
+    text.push_str("========================= 1 failed, 2999 passed in 12.3s ========================\n");
     while text.len() < size {
-        text.push_str(fx.text);
+        text.push_str("tests/test_mod.py::test_pad_case PASSED [ 99%]\n");
     }
     // 按字符边界截到 1MB，避免把多字节字符切成两半。
     let mut cut = size;

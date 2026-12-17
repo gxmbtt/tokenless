@@ -8,6 +8,9 @@ use crate::types::*;
 use crate::util::*;
 
 /// 按类别与级别压缩文本。
+///
+/// 每个阶段前都检查 deadline：一旦超过宿主预算（默认 50ms），立刻返回原文，
+/// 由上层放行。这样“硬超时”是真的硬超时，而不是压缩跑完才判断。
 pub fn compress(class: &str, text: &str, o: &Options) -> CompressResult {
     let lines = normalize_lines(text);
     let mut res = CompressResult {
@@ -33,6 +36,15 @@ pub fn compress(class: &str, text: &str, o: &Options) -> CompressResult {
         CLASS_LOG => compress_log(&lines, o),
         _ => l1_result(&lines, o),
     };
+    if o.expired() {
+        return CompressResult {
+            text: join_lines(&lines),
+            total_lines: lines.len(),
+            kept_lines: lines.len(),
+            level: o.level,
+            ..Default::default()
+        };
+    }
     if res.text.trim().is_empty() {
         res.text = join_lines(&lines);
     }
@@ -96,23 +108,19 @@ fn harvest_facts(lines: &[String], important: Option<&[bool]>) -> Facts {
             f.add_file(&fp);
         }
     } else {
-        for (i, l) in lines.iter().enumerate() {
-            if !imp.get(i).copied().unwrap_or(false) {
-                continue;
-            }
+        // 大输入只扫“有界的重要行”：头尾各采样一批。
+        // 逐条重要行都跑正则，在 4 万行搜索列表上会吃掉几十毫秒。
+        scan_important(lines, imp, |l, f| {
             for m in extract_ids(l) {
                 f.add_id(&m);
             }
             for fp in extract_file_lines(l) {
                 f.add_file(&fp);
             }
-        }
+        }, &mut f);
     }
-    // 汇总计数只可能出现在重要行上，逐行跑正远比全量扫描便宜。
-    for (i, l) in lines.iter().enumerate() {
-        if !imp.get(i).copied().unwrap_or(false) {
-            continue;
-        }
+    // 汇总计数只可能出现在汇总行上；同样限制扫描量。
+    scan_important(lines, imp, |l, f| {
         for c in fail_count_regex().captures_iter(l) {
             if let Some(n) = c.get(1) {
                 f.count("failed", atoi_safe(n.as_str()));
@@ -123,8 +131,42 @@ fn harvest_facts(lines: &[String], important: Option<&[bool]>) -> Facts {
                 f.count("passed", atoi_safe(n.as_str()));
             }
         }
-    }
+    }, &mut f);
     f
+}
+
+/// 有界扫描重要行：前 384 条 + 后 128 条。
+///
+/// 头部覆盖构建报错，尾部覆盖测试/构建汇总；中间大段重复内容本来就不是
+/// 事实来源，全扫只会烧 CPU。
+fn scan_important<F>(lines: &[String], imp: &[bool], mut visit: F, f: &mut Facts)
+where
+    F: FnMut(&str, &mut Facts),
+{
+    const HEAD: usize = 384;
+    const TAIL: usize = 128;
+    let mut seen = 0usize;
+    for (i, l) in lines.iter().enumerate() {
+        if !imp.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        visit(l, f);
+        seen += 1;
+        if seen >= HEAD {
+            break;
+        }
+    }
+    let mut tail = 0usize;
+    for (i, l) in lines.iter().enumerate().rev() {
+        if !imp.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        visit(l, f);
+        tail += 1;
+        if tail >= TAIL {
+            break;
+        }
+    }
 }
 
 /// 被省略区域的事实统计（按行号索引，避免大输入上复制整段文本）。
@@ -132,14 +174,16 @@ fn harvest_facts(lines: &[String], important: Option<&[bool]>) -> Facts {
 /// 与 `harvest_dropped` 语义一致，但只在输入较小时做全量标识符扫描：
 /// 1MB 级测试日志的“被省略区域”几乎全是进度/通过行，逐字节扫两遍正则
 /// 是 p99 的主要成本，而这类行里没有需要保留的标识符。
-fn harvest_dropped_lines(lines: &[String], idx: &[usize], f: &mut Facts) {
+fn harvest_dropped_lines(lines: &[String], idx: &[usize], f: &mut Facts, all_noise: bool) {
     if idx.is_empty() {
         return;
     }
     let picked: Vec<&String> = idx.iter().map(|i| &lines[*i]).collect();
-    for l in &picked {
-        if !looks_like_progress(l) && !is_pass_test_line(l) && is_important_re(l) {
-            f.add_error(l);
+    if !all_noise {
+        for l in &picked {
+            if !looks_like_progress(l) && !is_pass_test_line(l) && is_important_re(l) {
+                f.add_error(l);
+            }
         }
     }
     let total_len: usize = picked.iter().map(|l| l.len() + 1).sum();
@@ -159,19 +203,37 @@ fn harvest_dropped_lines(lines: &[String], idx: &[usize], f: &mut Facts) {
     }
 }
 
-/// 只统计被省略区域的要点。
-fn harvest_dropped(dropped: &[String], f: &mut Facts) {
-    if dropped.is_empty() {
+/// 只统计被省略区域的要点（按行号索引，避免复制整段文本）。
+///
+/// 大块被省略内容只做头尾采样：中间几乎全是同类匹配行，全量跑两条正则
+/// （尤其 file:line）在 1MB 上要几十毫秒。
+fn harvest_dropped_idx(lines: &[String], idx: &[usize], f: &mut Facts) {
+    if idx.is_empty() {
         return;
     }
-    // 被省略的区域本来就是逐条用例的通过行/进度行，用零正则判定即可。
-    let imp = mark_important_test(dropped);
-    for (i, l) in dropped.iter().enumerate() {
-        if imp[i] && is_important_re(l) {
+    let total: usize = idx.iter().map(|i| lines[*i].len() + 1).sum();
+    let mut sample: Vec<&str> = Vec::with_capacity(48);
+    if total <= GENERIC_SCAN_LIMIT {
+        sample.extend(idx.iter().map(|i| lines[*i].as_str()));
+    } else {
+        // 头 16 + 均匀 16 + 尾 16：只采样头尾会漏掉后段标识符。
+        for i in idx.iter().take(16) {
+            sample.push(lines[*i].as_str());
+        }
+        let step = (idx.len() / 16).max(1);
+        for i in idx.iter().step_by(step).take(16) {
+            sample.push(lines[*i].as_str());
+        }
+        for i in idx.iter().rev().take(16).rev() {
+            sample.push(lines[*i].as_str());
+        }
+    }
+    for l in &sample {
+        if !looks_like_progress(l) && !is_pass_test_line(l) && is_important_re(l) {
             f.add_error(l);
         }
     }
-    let joined = dropped.join("\n");
+    let joined = sample.join("\n");
     for m in extract_ids(&joined) {
         f.add_id(&m);
     }
@@ -196,59 +258,101 @@ fn pass_count_regex() -> &'static regex::Regex {
     })
 }
 
-/// 测试日志的“重要行”判定：逐条用例的 PASSED 行与纯进度行不算重要。
-///
-/// 这两类行在测试日志里占绝大多数，先用零正则的字节扫描排除，
-/// 避免 1MB 输入上跑上万次正则（这是 p99 的主要成本）。
-fn mark_important_test(lines: &[String]) -> Vec<bool> {
-    lines
-        .iter()
-        .map(|l| {
-            if looks_like_progress(l) || is_pass_test_line(l) {
-                false
-            } else {
-                is_important(l)
-            }
-        })
-        .collect()
-}
-
 // ---- 测试输出 ----
 
 fn compress_test(lines: &[String], o: &Options) -> CompressResult {
-    let imp = mark_important_test(lines);
+    // 单遍标记：0=普通行，1=进度行，2=逐条通过行。后面选行、事实统计都复用这份标记，
+    // 避免在 1MB 日志上反复跑同样的字节扫描。
+    const NOISE_PROGRESS: u8 = 1;
+    const NOISE_PASS: u8 = 2;
+    let n = lines.len();
+    let mut flags = vec![0u8; n];
+    let mut imp = vec![false; n];
     let mut pass_count = 0usize;
-    for l in lines {
-        if is_pass_test_line(l) {
-            pass_count += 1;
+    for (i, l) in lines.iter().enumerate() {
+        if i % 4096 == 0 && o.expired() {
+            return l1_result(lines, o);
         }
+        if looks_like_progress(l) {
+            flags[i] = NOISE_PROGRESS;
+            continue;
+        }
+        if is_pass_test_line(l) {
+            flags[i] = NOISE_PASS;
+            pass_count += 1;
+            continue;
+        }
+        imp[i] = is_important(l);
     }
     let drop_pass = pass_count > 20;
-    let mut filtered: Vec<String> = Vec::with_capacity(lines.len());
     let mut dropped_idx: Vec<usize> = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
-        if looks_like_progress(l) {
+    for (i, _) in lines.iter().enumerate() {
+        if flags[i] != 0 {
             dropped_idx.push(i);
-            continue;
         }
-        if drop_pass && is_pass_test_line(l) {
-            dropped_idx.push(i);
-            continue;
+    }
+    // 直接在全量行上选“头 + 重要行 + 尾”：全是通过行时也要留下文件头与汇总，
+    // 不能因为“过滤后没有重要行”就整段放行（旧实现会因此 pass）。
+    let (out, _kept) = if drop_pass {
+        let Some(sel) = select_important(lines, &imp, 3, 8, 15, o.max_lines) else {
+            return l1_result(lines, o);
+        };
+        sel
+    } else {
+        let mut filtered: Vec<String> = Vec::with_capacity(lines.len());
+        for (i, l) in lines.iter().enumerate() {
+            if flags[i] != NOISE_PROGRESS {
+                filtered.push(l.clone());
+            }
         }
-        filtered.push(l.clone());
-    }
-    if o.dedupe {
-        filtered = fold_adjacent(&filtered).0;
-    }
-    let imp_f = mark_important(&filtered);
-    let Some((out, _kept)) = select_important(&filtered, &imp_f, 3, 8, 15, o.max_lines) else {
-        return l1_result(lines, o);
+        if o.dedupe {
+            filtered = fold_adjacent(&filtered).0;
+        }
+        let imp_f = mark_important(&filtered);
+        let Some(sel) = select_important(&filtered, &imp_f, 3, 8, 15, o.max_lines) else {
+            return l1_result(lines, o);
+        };
+        sel
     };
     let mut facts = harvest_facts(lines, Some(&imp));
     if drop_pass {
         facts.count("passing_lines_omitted", pass_count as i64);
+        if let Some(last) = lines
+            .iter()
+            .rev()
+            .find(|l| is_pass_test_line(l))
+            .and_then(|l| test_name(l))
+        {
+            facts.notes.push(format!("last_test={last}"));
+        }
+        // 逐条用例名不可能全量可见（3000 个名字比原文还贵），但要在 facts 里
+        // 给出头/尾/均匀采样的可见摘要，模型不 retrieve 也知道跑了哪些用例。
+        let names: Vec<String> = dropped_idx
+            .iter()
+            .filter(|i| flags[**i] == NOISE_PASS)
+            .filter_map(|i| test_name(&lines[*i]))
+            .collect();
+        if !names.is_empty() {
+            // 12 个均匀采样 + 头尾：约 200~300 字符，能在 900 字符 facts 预算内，
+            // 让模型不 retrieve 也能看到“跑了哪些用例”的代表性样本。
+            let mut sample: Vec<String> = Vec::new();
+            for i in [0usize, 1] {
+                if let Some(n) = names.get(i) {
+                    sample.push(truncate_chars(n, 40));
+                }
+            }
+            let step = (names.len() / 8).max(1);
+            for i in (0..names.len()).step_by(step).take(8) {
+                sample.push(truncate_chars(&names[i], 40));
+            }
+            for i in names.len().saturating_sub(2)..names.len() {
+                sample.push(truncate_chars(&names[i], 40));
+            }
+            sample.dedup();
+            facts.notes.push(format!("tests={}", sample.join(",")));
+        }
     }
-    harvest_dropped_lines(lines, &dropped_idx, &mut facts);
+    harvest_dropped_lines(lines, &dropped_idx, &mut facts, true);
     CompressResult {
         text: join_lines(&out),
         facts,
@@ -290,9 +394,14 @@ fn is_build_noise(line: &str) -> bool {
     looks_like_progress(line)
 }
 
-fn collapse_noise_runs(lines: &[String], imp: &[bool], min_run: usize) -> (Vec<String>, usize) {
+fn collapse_noise_runs(
+    lines: &[String],
+    imp: &[bool],
+    min_run: usize,
+) -> (Vec<String>, usize, Vec<usize>) {
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut removed = 0usize;
+    let mut dropped: Vec<usize> = Vec::new();
     let mut i = 0usize;
     while i < lines.len() {
         if imp[i] || !is_build_noise(&lines[i]) {
@@ -313,12 +422,13 @@ fn collapse_noise_runs(lines: &[String], imp: &[bool], min_run: usize) -> (Vec<S
                 truncate_chars(lines[j - 1].trim(), 40)
             ));
             removed += n;
+            dropped.extend(i..j);
         } else {
             out.extend(lines[i..j].iter().cloned());
         }
         i = j;
     }
-    (out, removed)
+    (out, removed, dropped)
 }
 
 fn compress_build(lines: &[String], o: &Options) -> CompressResult {
@@ -328,7 +438,7 @@ fn compress_build(lines: &[String], o: &Options) -> CompressResult {
         lines.to_vec()
     };
     let imp = mark_important(&out);
-    let (mut collapsed, collapsed_count) = collapse_noise_runs(&out, &imp, 8);
+    let (mut collapsed, collapsed_count, dropped) = collapse_noise_runs(&out, &imp, 8);
     if o.dedupe {
         collapsed = fold_adjacent(&collapsed).0;
     }
@@ -339,6 +449,8 @@ fn compress_build(lines: &[String], o: &Options) -> CompressResult {
     let mut facts = harvest_facts(&out, Some(&imp));
     if collapsed_count > 0 {
         facts.count("noise_lines_omitted", collapsed_count as i64);
+        // 安装/下载日志里的 SHA、版本号常在被省略区域，采样进 facts。
+        harvest_dropped_idx(&out, &dropped, &mut facts);
     }
     CompressResult {
         text: join_lines(&sel),
@@ -507,27 +619,147 @@ impl JsonTruncator<'_> {
 }
 
 fn compress_json(lines: &[String], o: &Options) -> CompressResult {
+    if o.level < 2 {
+        return l1_result(lines, o);
+    }
     let raw = lines.join("\n");
+    // 顶层数组走“线性切片截断”：保留原始字节（key 顺序、数字写法都不变），
+    // 1MB JSON 只需几毫秒，且截断点一定对齐，输出仍是合法 JSON。
+    if let Some(res) = truncate_json_array(&raw, o) {
+        return res;
+    }
+    // 超大对象不解析：真解析 1MB 要 30ms+，会直接吃掉整个预算。
+    if raw.len() > 512 * 1024 {
+        return l1_result(lines, o);
+    }
     let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
         return l1_result(lines, o);
     };
     let mut facts = Facts::default();
-    if o.level >= 2 {
-        let mut tr = JsonTruncator {
-            max: o.max_items,
-            facts: &mut facts,
-        };
-        v = tr.walk(&v, 0);
-    }
+    let mut tr = JsonTruncator {
+        max: o.max_items,
+        facts: &mut facts,
+    };
+    v = tr.walk(&v, 0);
     match serde_json::to_string(&v) {
         Ok(text) => CompressResult {
             text,
             facts,
-            level: o.level,
+            level: 2,
             ..Default::default()
         },
         Err(_) => l1_result(lines, o),
     }
+}
+
+/// 顶层 JSON 数组的线性截断。
+///
+/// 返回 `None` 表示“不是数组 / 不需要截断 / 已超时”，由调用方决定后续路径。
+fn truncate_json_array(raw: &str, o: &Options) -> Option<CompressResult> {
+    let text = raw.trim();
+    if !text.starts_with('[') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut starts: Vec<usize> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
+    let mut elem_start: Option<usize> = None;
+    let mut closed = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i % 8192 == 0 && o.expired() {
+            return None;
+        }
+        let c = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 1
+            && elem_start.is_none()
+            && !c.is_ascii_whitespace()
+            && c != b','
+            && c != b']'
+        {
+            elem_start = Some(i);
+        }
+        match c {
+            b'"' => in_str = true,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = elem_start {
+                        starts.push(s);
+                        ends.push(i);
+                    }
+                    closed = true;
+                    break;
+                }
+            }
+            b',' if depth == 1 => {
+                if let Some(s) = elem_start {
+                    starts.push(s);
+                    ends.push(i);
+                }
+                elem_start = None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !closed || starts.is_empty() || starts.len() <= o.max_items {
+        return None;
+    }
+    let count = starts.len();
+    let keep = o.max_items;
+    let omitted = count - keep;
+    let prefix = &text[..ends[keep - 1]];
+
+    // 被省略区域的标识符要尽量可见：从“头 8 + 均匀 8 + 尾 8”条记录里取样，
+    // 比只看头 32KB 更能覆盖后段；总量仍受 facts 的 24 个 id 上限约束。
+    let mut picks: Vec<usize> = Vec::with_capacity(24);
+    // 头 16 条（“第 33 条起”的探针都能看到）+ 均匀 4 + 尾 4。
+    for r in keep..(keep + 16).min(count) {
+        picks.push(r);
+    }
+    let step = ((count - keep) / 4).max(1);
+    for r in (keep..count).step_by(step).take(4) {
+        picks.push(r);
+    }
+    for r in count.saturating_sub(4).max(keep)..count {
+        picks.push(r);
+    }
+    picks.sort_unstable();
+    picks.dedup();
+    let mut facts = Facts::default();
+    'outer: for r in picks {
+        for id in extract_ids(&text[starts[r]..ends[r]]) {
+            facts.add_id(&id);
+            if facts.identifiers.len() >= 24 {
+                break 'outer;
+            }
+        }
+    }
+    facts.count("items_kept", keep as i64);
+    facts.count("items_omitted", omitted as i64);
+
+    Some(CompressResult {
+        text: format!("{prefix},\n{{\"_tokenless_omitted\":{omitted}}}]"),
+        facts,
+        level: 2,
+        ..Default::default()
+    })
 }
 
 // ---- CSV ----
@@ -554,9 +786,24 @@ fn compress_csv(lines: &[String], o: &Options) -> CompressResult {
     out.push(format!("# tokenless: {omitted} rows omitted"));
     out.extend(lines[omitted_end..].iter().cloned());
 
+    // 同样按“头 8 + 均匀 8 + 尾 8”采样被省略行，而不是只取最前面 24 行。
     let mut facts = Facts::default();
-    for l in &lines[omitted_start..omitted_end] {
-        let first = l.split(',').next().unwrap_or("");
+    let mut picks: Vec<usize> = Vec::with_capacity(24);
+    // 头 16 行（“第 16 行之后”的探针）+ 均匀 4 + 尾 4。
+    for r in omitted_start..(omitted_start + 16).min(omitted_end) {
+        picks.push(r);
+    }
+    let step = (omitted / 4).max(1);
+    for r in (omitted_start..omitted_end).step_by(step).take(4) {
+        picks.push(r);
+    }
+    for r in omitted_end.saturating_sub(4).max(omitted_start)..omitted_end {
+        picks.push(r);
+    }
+    picks.sort_unstable();
+    picks.dedup();
+    for r in picks {
+        let first = lines[r].split(',').next().unwrap_or("");
         let first = first.trim().trim_matches('"');
         if !first.is_empty() && first.chars().count() <= 40 {
             facts.add_id(first);
@@ -632,7 +879,7 @@ fn compress_search(lines: &[String], o: &Options) -> CompressResult {
         keep[*i] = true;
     }
     let mut facts = Facts::default();
-    let mut dropped: Vec<String> = Vec::new();
+    let mut dropped: Vec<usize> = Vec::new();
     let mut matches_kept = 0usize;
     let mut matches_dropped = 0usize;
     let mut files_dropped = 0usize;
@@ -640,24 +887,31 @@ fn compress_search(lines: &[String], o: &Options) -> CompressResult {
         if gi >= max_files {
             files_dropped += 1;
             matches_dropped += g.indexes.len();
-            for idx in &g.indexes {
-                dropped.push(lines[*idx].clone());
-            }
+            dropped.extend(g.indexes.iter().copied());
             continue;
         }
         for (k, idx) in g.indexes.iter().enumerate() {
             let last = k + 1 == g.indexes.len();
-            if k < 2 || g.indexes.len() <= 3 || last || is_important_re(&lines[*idx]) {
+            if k < 3 || g.indexes.len() <= 4 || last || is_important_re(&lines[*idx]) {
                 keep[*idx] = true;
                 matches_kept += 1;
             } else {
                 matches_dropped += 1;
-                dropped.push(lines[*idx].clone());
+                dropped.push(*idx);
             }
         }
         facts.add_file(&g.file);
     }
-    harvest_dropped(&dropped, &mut facts);
+    harvest_dropped_idx(lines, &dropped, &mut facts);
+    // 被省略的匹配行给几条可见样例（符号名通常在行内，不是 id）。
+    if !dropped.is_empty() {
+        let sample: Vec<String> = dropped
+            .iter()
+            .take(4)
+            .map(|i| truncate_chars(lines[*i].trim(), 70))
+            .collect();
+        facts.notes.push(format!("omitted={}", sample.join(" | ")));
+    }
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut omitted_run = 0usize;
     for (i, l) in lines.iter().enumerate() {

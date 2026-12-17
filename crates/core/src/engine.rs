@@ -1,14 +1,17 @@
 //! 内核装配体：把分类、压缩、守卫、净收益门控、stash 与统计串起来。
 //!
 //! 无网络、无模型调用；所有 IO 都在本地数据目录。
+//!
+//! 三条硬约束：
+//! 1. 50ms 硬超时是真的硬超时：compress / guard 内部都检查 deadline；
+//! 2. 每次处理（包括早退放行）都记账，`stats` 才能看到最坏情况；
+//! 3. 守卫的“可见性”判断基于**最终渲染出来的**内容与 facts，而不是内核内部数据。
 
 use std::time::{Duration, Instant};
 
-use tokenless_proto::{
-    Request, Response, ResultPayload, ACTION_PASS, ACTION_REPLACE, VERSION,
-};
+use tokenless_proto::{Request, Response, ResultPayload, ACTION_REPLACE, VERSION};
 
-use crate::classify::{classify, Classification};
+use crate::classify::classify;
 use crate::compress::compress;
 use crate::config::{self, Config};
 use crate::guard::{guard, render_facts};
@@ -25,6 +28,24 @@ pub struct Engine {
     pub cfg: Config,
     pub stash: Option<StashStore>,
     pub stats: Option<StatsStore>,
+}
+
+struct Outcome {
+    resp: Response,
+    record: Option<Record>,
+    cmd_hash: String,
+    replaced: bool,
+}
+
+impl Outcome {
+    fn pass() -> Self {
+        Self {
+            resp: Response::pass(),
+            record: None,
+            cmd_hash: String::new(),
+            replaced: false,
+        }
+    }
 }
 
 impl Engine {
@@ -51,47 +72,127 @@ impl Engine {
     /// 内核唯一入口。任何异常都返回 pass（fail-open）。
     pub fn process(&self, req: &Request, mode: &str) -> Response {
         let start = Instant::now();
+        let out = self.decide(req, mode, start);
+        if let Some(mut rec) = out.record {
+            rec.latency_ms = elapsed_ms(start);
+            if let Some(st) = &self.stats {
+                let _ = st.append(rec);
+            }
+        }
+        // 窗口对“所有”命令推进：否则中间夹几条 echo/ls，重跑检测就永远命中。
+        if !out.cmd_hash.is_empty() {
+            self.note_command(req, &out.cmd_hash, out.replaced);
+        }
+        out.resp
+    }
+
+    fn decide(&self, req: &Request, mode: &str, start: Instant) -> Outcome {
         if !self.cfg.general.enabled || config::disabled_by_env() || req.event != "post-tool" {
-            return Response::pass();
+            return Outcome::pass();
         }
         let text = req.result.combined();
-        if text.trim().is_empty() || text.contains('\0') {
-            return Response::pass();
+        if text.trim().is_empty() {
+            return Outcome::pass();
         }
-        let cls = classify(&req.tool, req.input.as_ref(), &text);
-        if cls.class == CLASS_FILE_READ || cls.level == 0 || self.cfg.class_disabled(&cls.class) {
-            return Response::pass();
+        if text.contains('\0') {
+            let mut out = Outcome::pass();
+            out.record = Some(self.record_base(req, mode, "binary", 0, 0, 0, "pass", "binary", 0, 0));
+            return out;
         }
-        let before = estimate(&text);
+
+        let mut cls = classify(&req.tool, req.input.as_ref(), &text);
+        if cls.class == CLASS_FILE_READ {
+            if !self.cfg.policy.compress_file_reads {
+                let mut out = Outcome::pass();
+                out.record = Some(self.record_base(
+                    req, mode, CLASS_FILE_READ, 0, 0, 0, "pass", "file_read", 0, 0,
+                ));
+                return out;
+            }
+            // 配置允许时，按内容重新分类（不走工具名的 file-read 直通）。
+            cls = classify("bash", None, &text);
+        }
+        let cmd_hash = if cls.command.is_empty() {
+            String::new()
+        } else {
+            stats::cmd_hash(&cls.command)
+        };
+
+        if cls.level == 0 || self.cfg.class_disabled(&cls.class) {
+            let mut out = Outcome::pass();
+            out.cmd_hash = cmd_hash;
+            let tokens = quick_estimate(&text);
+            out.record = Some(self.record_base(
+                req,
+                mode,
+                &cls.class,
+                cls.level,
+                tokens,
+                tokens,
+                "pass",
+                "class_skipped",
+                text.len(),
+                0,
+            ));
+            return out;
+        }
+
+        let before = quick_estimate(&text);
         if before < self.cfg.policy.pass_through_under_tokens {
-            return Response::pass();
+            let mut out = Outcome::pass();
+            out.cmd_hash = cmd_hash;
+            out.record = Some(self.record_base(
+                req,
+                mode,
+                &cls.class,
+                cls.level,
+                before,
+                before,
+                "pass",
+                "under_threshold",
+                text.len(),
+                0,
+            ));
+            return out;
         }
 
         // 同命令重跑检测：上次压过、窗口内又跑同一命令 → 本次放行，避免模型反复执行。
-        let mut cmd_hash = String::new();
-        if !cls.command.is_empty() && !req.session_id.is_empty() {
+        if !cmd_hash.is_empty() && !req.session_id.is_empty() {
             if let Some(st) = &self.stats {
-                cmd_hash = stats::cmd_hash(&cls.command);
                 if st.seen_recently(&req.session_id, &cmd_hash, self.cfg.compress.rerun_window) {
-                    return Response::pass();
+                    let mut out = Outcome::pass();
+                    out.cmd_hash = cmd_hash;
+                    out.record = Some(self.record_base(
+                        req,
+                        mode,
+                        &cls.class,
+                        cls.level,
+                        before,
+                        before,
+                        "pass",
+                        "rerun",
+                        text.len(),
+                        0,
+                    ));
+                    return out;
                 }
             }
         }
 
         let deadline = start + Duration::from_millis(self.cfg.fail_open.timeout_ms);
+        let total_bytes = text.len();
         // 只有超限时才复制一份截断版本；常路径直接借用原文，省掉 1MB 拷贝。
         let mut truncated_owned: Option<String> = None;
-        let mut truncated_input = false;
+        let mut truncated = false;
         if text.len() > self.cfg.fail_open.max_input_bytes {
             truncated_owned = Some(head_tail(&text, self.cfg.fail_open.max_input_bytes));
-            truncated_input = true;
+            truncated = true;
         }
         let input_text: &str = truncated_owned.as_deref().unwrap_or(&text);
+        // 统计口径跟“实际处理的部分”一致：截断时不要拿完整原文算节省。
+        let before = if truncated { estimate(input_text) } else { before };
 
-        let mut level = cls.level;
-        if level > self.cfg.policy.level_max {
-            level = self.cfg.policy.level_max;
-        }
+        let mut level = cls.level.min(self.cfg.policy.level_max);
         // 没有 stash 就没有可逆性，只允许 L1（信息保持）。
         if self.stash.is_none() && level > 1 {
             level = 1;
@@ -109,39 +210,104 @@ impl Engine {
             deadline: Some(deadline),
         };
         let res = compress(&cls.class, input_text, &o);
-        if Instant::now() > deadline {
-            return Response::pass();
+        let mk_pass = |reason: &str| -> Outcome {
+            let mut out = Outcome::pass();
+            out.cmd_hash = cmd_hash.clone();
+            out.record = Some(self.record_base(
+                req,
+                mode,
+                &cls.class,
+                level,
+                before,
+                before,
+                "pass",
+                reason,
+                total_bytes,
+                0,
+            ));
+            out
+        };
+        if expired(deadline) {
+            return mk_pass("deadline");
         }
-        let mut g = guard(&cls.class, input_text, &res.text, res.facts.clone(), level);
-        if truncated_input {
-            g.facts.notes.push("input truncated".to_string());
+        if res.text.trim() == input_text.trim() {
+            // 什么都没改（L1 无去重、或压缩放弃），直接放行，连守卫都不用跑。
+            return mk_pass("no_change");
         }
+
+        let mut facts = res.facts.clone();
+        if truncated {
+            // 这里还不知道 stash 能否成功（>4MB 会失败），所以不承诺可恢复；
+            // 最终 banner 在拿到 stash id 之后再决定措辞。
+            facts.notes.push(format!(
+                "input truncated: kept {}B of {}B; middle lines not analyzed",
+                input_text.len(),
+                total_bytes
+            ));
+        }
+        // 可见性判断必须用“最终会渲染出来的 facts 行”。
+        let visible_facts = render_facts(&facts);
+        let g = guard(
+            &cls.class,
+            input_text,
+            &res.text,
+            facts,
+            &visible_facts,
+            Some(deadline),
+        );
         if !g.ok {
-            self.record(
-                req, mode, &cls, level, before, before, ACTION_PASS, &g.reason, "", &res, false, start,
-            );
-            return Response::pass();
+            return mk_pass(if g.timed_out { "deadline" } else { &g.reason });
         }
         let content = g.text.clone();
         if content.is_empty() || content.trim() == input_text.trim() {
-            return Response::pass();
+            return mk_pass("no_change");
         }
         if estimate(&content) >= before {
-            return Response::pass();
+            return mk_pass("no_gain");
         }
 
-        let mut marker = build_marker(
-            ID_PLACEHOLDER,
-            &cls.class,
-            req.result.exit_code,
-            crate::util::count_kept(&content),
-            res.total_lines,
-            &g.facts,
-        );
-        let mut after = estimate(&format!("{content}\n{marker}"));
+        let facts_line = render_facts(&g.facts);
+        let kept = crate::util::count_kept(&content);
+        // banner 必须基于“实际拿到的 stash id”：5MB 这类超过 stash 上限的输入，
+        // 中间内容是真丢，不能写成“recoverable”。
+        let banner = |id: &str| -> Option<String> {
+            if !truncated {
+                return None;
+            }
+            Some(format!(
+                "[tokenless] input truncated: {total_bytes}B total, analyzed first/last of {}B; middle {}",
+                self.cfg.fail_open.max_input_bytes,
+                if id.is_empty() {
+                    "NOT recoverable (stash disabled or too large)"
+                } else {
+                    "recoverable: tokenless retrieve"
+                }
+            ))
+        };
+        let build = |id: &str| -> String {
+            if cls.class == CLASS_JSON {
+                if let Some(json) = inject_json_marker(&content, id, &facts_line, truncated) {
+                    return json;
+                }
+            }
+            let marker = build_marker(
+                id,
+                &cls.class,
+                req.result.exit_code,
+                kept,
+                res.total_lines,
+                &facts_line,
+            );
+            match banner(id) {
+                Some(b) => format!("{b}\n{content}\n{marker}"),
+                None => format!("{content}\n{marker}"),
+            }
+        };
+
+        let mut output = build(ID_PLACEHOLDER);
+        let mut after = estimate(&output);
         if !self.net_win(before, after) {
-            self.note_command(req, &cmd_hash, false);
-            return Response::pass();
+            return mk_pass("net_win");
         }
 
         let stash_id = match &self.stash {
@@ -157,25 +323,15 @@ impl Engine {
             },
             None => String::new(),
         };
-        if stash_id.is_empty() {
-            marker = build_marker(
-                "",
-                &cls.class,
-                req.result.exit_code,
-                crate::util::count_kept(&content),
-                res.total_lines,
-                &g.facts,
-            );
+        output = if stash_id.is_empty() {
+            build("")
         } else {
-            marker = marker.replace(ID_PLACEHOLDER, &stash_id);
-        }
-
-        let mut output = format!("{content}\n{marker}");
+            build(&stash_id)
+        };
         after = estimate(&output);
         let pct = savings_pct(before, after);
         if !self.net_win(before, after) {
-            self.note_command(req, &cmd_hash, false);
-            return Response::pass();
+            return mk_pass("net_win");
         }
         output = output.replace(PCT_PLACEHOLDER, &format!("{pct:.1}"));
 
@@ -189,28 +345,51 @@ impl Engine {
             latency_ms: elapsed_ms(start),
             guard: "pass".to_string(),
             removed_lines: res.removed_lines,
-            kept_lines: crate::util::count_kept(&content),
+            kept_lines: kept,
             total_lines: res.total_lines,
             exit_code: req.result.exit_code,
             shadow,
+            truncated,
+            bytes_total: total_bytes,
             notes: g.facts.notes.clone(),
         };
-        if shadow {
-            self.record(
-                req, mode, &cls, level, before, after, ACTION_PASS, "pass", &stash_id, &res, true, start,
-            );
-            return Response::pass();
-        }
-        self.record(
-            req, mode, &cls, level, before, after, ACTION_REPLACE, "pass", &stash_id, &res, false, start,
+        let mut rec = self.record_base(
+            req,
+            mode,
+            &cls.class,
+            level,
+            before,
+            after,
+            if shadow { "pass" } else { ACTION_REPLACE },
+            "pass",
+            total_bytes,
+            res.total_lines,
         );
-        self.note_command(req, &cmd_hash, true);
-        Response {
-            v: VERSION,
-            action: ACTION_REPLACE.to_string(),
-            output: Some(output),
-            meta: Some(meta),
-            facts: Vec::new(),
+        rec.stash = stash_id.clone();
+        rec.shadow = shadow;
+        rec.truncated = truncated;
+        rec.kept = kept;
+        // 命中缓存/统计的是“实际输出”的大小
+        rec.saved_pct = pct;
+        if shadow {
+            return Outcome {
+                resp: Response::pass(),
+                record: Some(rec),
+                cmd_hash: cmd_hash.clone(),
+                replaced: false,
+            };
+        }
+        Outcome {
+            resp: Response {
+                v: VERSION,
+                action: ACTION_REPLACE.to_string(),
+                output: Some(output),
+                meta: Some(meta),
+                facts: Vec::new(),
+            },
+            record: Some(rec),
+            cmd_hash: cmd_hash.clone(),
+            replaced: true,
         }
     }
 
@@ -231,49 +410,42 @@ impl Engine {
         st.note_command(&req.session_id, cmd_hash, replaced);
     }
 
+    /// 构造基础记录（未填 stash/kept/shadow 等细项）。
     #[allow(clippy::too_many_arguments)]
-    fn record(
+    fn record_base(
         &self,
         req: &Request,
         mode: &str,
-        cls: &Classification,
+        class: &str,
         level: u8,
         before: usize,
         after: usize,
         action: &str,
-        guard_reason: &str,
-        stash_id: &str,
-        res: &CompressResult,
-        shadow: bool,
-        start: Instant,
-    ) {
-        let Some(st) = &self.stats else { return };
-        if !self.cfg.stats.enabled {
-            return;
-        }
+        guard: &str,
+        bytes: usize,
+        lines: usize,
+    ) -> Record {
         let mode_name = if mode.is_empty() { "hook" } else { mode };
-        let _ = st.append(Record {
+        Record {
             host: req.host.clone(),
             event: req.event.clone(),
             tool: req.tool.clone(),
             session: req.session_id.clone(),
-            class: cls.class.clone(),
+            class: class.to_string(),
             level,
             mode: mode_name.to_string(),
             action: action.to_string(),
             tokens_before: before,
             tokens_after: after,
             saved_pct: savings_pct(before, after),
-            guard: guard_reason.to_string(),
-            stash: stash_id.to_string(),
-            latency_ms: elapsed_ms(start),
-            lines: res.total_lines,
-            kept: crate::util::count_kept(&res.text),
+            guard: guard.to_string(),
+            latency_ms: 0.0,
+            lines,
             exit: req.result.exit_code,
             tag: self.cfg.general.tag.clone(),
-            shadow,
+            bytes,
             ..Default::default()
-        });
+        }
     }
 
     /// 供 CLI 直接压缩一段文本（不写 stash/stats）。
@@ -292,18 +464,31 @@ impl Engine {
     }
 }
 
+fn expired(deadline: Instant) -> bool {
+    Instant::now() > deadline
+}
+
 fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_micros() as f64 / 1000.0
 }
 
-/// 生成恢复标记。标记计入压缩成本，且必须 ≤40 token（有错误时放宽）。
+/// 大输入先粗估，避免为了记账再多扫一遍几 MB 文本。
+fn quick_estimate(s: &str) -> usize {
+    if s.len() > 2 * 1024 * 1024 {
+        (s.len() / 4).max(1)
+    } else {
+        estimate(s)
+    }
+}
+
+/// 生成恢复标记。`facts_line` 是已经渲染好的 facts（可能为空）。
 fn build_marker(
     id: &str,
     class: &str,
     exit: Option<i32>,
     kept: usize,
     total: usize,
-    f: &Facts,
+    facts_line: &str,
 ) -> String {
     let exit_str = match exit {
         Some(c) => c.to_string(),
@@ -319,15 +504,59 @@ fn build_marker(
             "[tokenless:{id_part}] {class} exit={exit_str} {kept}/{total} lines · saved={PCT_PLACEHOLDER}% · full: tokenless retrieve {id_part}"
         )
     };
-    let facts = render_facts(f);
-    if facts.is_empty() {
+    if facts_line.is_empty() {
         return line;
     }
-    let with_facts = format!("{line}\n{facts}");
-    if estimate(&with_facts) <= 40 || !f.errors.is_empty() {
-        return with_facts;
+    format!("{line}\n{facts_line}")
+}
+
+/// 把恢复信息注入 JSON 正文，保证“整段输出仍是合法 JSON”。
+///
+/// - 数组：patch 我们自己的 `{"_tokenless_omitted":N}` 元素；
+/// - 对象：在最后一个 `}` 前插入 `_tokenless` 字段。
+fn inject_json_marker(content: &str, id: &str, facts_line: &str, truncated: bool) -> Option<String> {
+    const OMIT: &str = "{\"_tokenless_omitted\":";
+    if let Some(idx) = content.rfind(OMIT) {
+        let rest = &content[idx + OMIT.len()..];
+        let close = rest.find('}')?;
+        let n: usize = rest[..close].trim().parse().ok()?;
+        let mut obj = format!("{{\"_tokenless_omitted\":{n}");
+        if !id.is_empty() {
+            obj.push_str(&format!(",\"_tokenless_retrieve\":\"{id}\""));
+        }
+        if !facts_line.is_empty() {
+            obj.push_str(",\"_tokenless_facts\":");
+            obj.push_str(&serde_json::to_string(facts_line).ok()?);
+        }
+        if truncated {
+            obj.push_str(",\"_tokenless_truncated\":true");
+        }
+        obj.push('}');
+        let mut out = String::with_capacity(content.len() + obj.len());
+        out.push_str(&content[..idx]);
+        out.push_str(&obj);
+        out.push_str(&content[idx + OMIT.len() + close + 1..]);
+        return Some(out);
     }
-    line
+    let t = content.trim_end();
+    if t.starts_with('{') && t.ends_with('}') {
+        let idx = t.len() - 1;
+        let prefix = t[..idx].trim_end();
+        let empty = prefix.ends_with('{');
+        let mut obj = String::from("\"_tokenless\":{");
+        obj.push_str(&format!("\"retrieve\":\"{id}\""));
+        if !facts_line.is_empty() {
+            obj.push_str(",\"facts\":");
+            obj.push_str(&serde_json::to_string(facts_line).ok()?);
+        }
+        if truncated {
+            obj.push_str(",\"truncated\":true");
+        }
+        obj.push('}');
+        let sep = if empty { "" } else { "," };
+        return Some(format!("{prefix}{sep}{obj}{}", &t[idx..]));
+    }
+    None
 }
 
 /// 保留头尾，中间截断；按字符边界切片，绝不切断 UTF-8。
@@ -369,17 +598,25 @@ pub fn post_tool_request(host: &str, tool: &str, text: &str) -> Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokenless_proto::ACTION_PASS;
 
     fn test_engine() -> Engine {
         let dir = std::env::temp_dir().join(format!(
-            "tl-engine-{}-{}",
+            "tl-engine-{}-{}-{}",
             std::process::id(),
-            crate::timeutil::now_millis()
+            crate::timeutil::now_millis(),
+            rand_suffix()
         ));
         std::env::set_var("TOKENLESS_HOME", &dir);
         let mut cfg = Config::default();
         cfg.policy.pass_through_under_tokens = 50;
         Engine::new(cfg)
+    }
+
+    fn rand_suffix() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        N.fetch_add(1, Ordering::Relaxed)
     }
 
     #[test]
@@ -392,7 +629,8 @@ mod tests {
     #[test]
     fn big_test_log_is_replaced_and_keeps_errors() {
         let eng = test_engine();
-        let mut text = String::from("============================= test session starts ==============================\n");
+        let mut text =
+            String::from("============================= test session starts ==============================\n");
         for i in 0..300 {
             text.push_str(&format!("tests/test_mod.py::test_case_{i:03} PASSED [ {i}%]\n"));
         }
@@ -407,6 +645,23 @@ mod tests {
     }
 
     #[test]
+    fn json_output_is_still_valid_json() {
+        let eng = test_engine();
+        let items: Vec<String> = (0..200)
+            .map(|i| format!("{{\"id\":{i},\"sha\":\"abc{i:04}\"}}"))
+            .collect();
+        let text = format!("[{}]", items.join(","));
+        let req = post_tool_request("selftest", "Bash", &text);
+        let resp = eng.process(&req, "hook");
+        assert_eq!(resp.action, ACTION_REPLACE);
+        let out = resp.output.unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(&out).expect("整段输出必须仍是合法 JSON");
+        assert!(v.as_array().is_some());
+        assert!(out.contains("_tokenless_omitted"));
+        assert!(out.contains("_tokenless_retrieve"));
+    }
+
+    #[test]
     fn file_read_is_skipped() {
         let eng = test_engine();
         let req = post_tool_request("selftest", "Read", &"package main\n".repeat(400));
@@ -418,5 +673,19 @@ mod tests {
         let eng = test_engine();
         let req = post_tool_request("selftest", "Bash", "abc\0def");
         assert_eq!(eng.process(&req, "hook").action, ACTION_PASS);
+    }
+
+    #[test]
+    fn shadow_only_records() {
+        let eng = test_engine();
+        let mut text = String::new();
+        for i in 0..400 {
+            text.push_str(&format!("2026-12-17T10:00:00Z INFO step {i}\n"));
+        }
+        text.push_str("2026-12-17T10:01:00Z ERROR boom\n");
+        let req = post_tool_request("selftest", "Bash", &text);
+        let resp = eng.process(&req, "shadow");
+        assert_eq!(resp.action, ACTION_PASS);
+        assert!(resp.output.is_none());
     }
 }
