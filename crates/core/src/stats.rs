@@ -269,6 +269,9 @@ pub fn summarize(records: &[Record], tag: &str) -> Summary {
         } else {
             sum.passed += 1;
         }
+        // 延迟统计要把 pass 也算进来：pass 往往是“压缩跑到一半才放弃”，
+        // 漏掉它会让 summary 只看得到成功路径，掩盖最坏延迟。
+        lat.push(r.latency_ms);
         if r.action == "pass" && !r.shadow {
             // pass 记录不参与节省计算，仅计数。
             continue;
@@ -285,7 +288,6 @@ pub fn summarize(records: &[Record], tag: &str) -> Summary {
         let hs = sum.by_host.entry(r.host.clone()).or_default();
         hs.count += 1;
         hs.saved += before as i64 - after as i64;
-        lat.push(r.latency_ms);
     }
     sum.saved = sum.tokens_before as i64 - sum.tokens_after as i64;
     if sum.tokens_before > 0 {

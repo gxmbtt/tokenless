@@ -180,10 +180,12 @@ impl Engine {
         }
 
         let deadline = start + Duration::from_millis(self.cfg.fail_open.timeout_ms);
-        let total_bytes = text.len();
+        // 宿主/快速解析已经截断过时，真实大小从 result.input_bytes 取，别按
+        // “截断后的长度”记账，否则节省率会虚高。
+        let total_bytes = req.result.input_bytes.unwrap_or(text.len()).max(text.len());
         // 只有超限时才复制一份截断版本；常路径直接借用原文，省掉 1MB 拷贝。
         let mut truncated_owned: Option<String> = None;
-        let mut truncated = false;
+        let mut truncated = req.result.truncated;
         if text.len() > self.cfg.fail_open.max_input_bytes {
             truncated_owned = Some(head_tail(&text, self.cfg.fail_open.max_input_bytes));
             truncated = true;
@@ -198,6 +200,9 @@ impl Engine {
             level = 1;
         }
         let shadow = mode == "shadow" || self.cfg.general.shadow;
+        // 事实索引预算：允许和输入一样大（再大就没有压缩收益了，由 net_win 拦下），
+        // 上限 1MB 防止 4MB 输入把索引做成几 MB。
+        let index_budget = input_text.len().clamp(8 * 1024, 1024 * 1024);
 
         let o = Options {
             level,
@@ -208,6 +213,7 @@ impl Engine {
             exit_code: req.result.exit_code,
             has_stash: self.stash.is_some(),
             deadline: Some(deadline),
+            index_budget,
         };
         let res = compress(&cls.class, input_text, &o);
         let mk_pass = |reason: &str| -> Outcome {
@@ -230,6 +236,10 @@ impl Engine {
         if expired(deadline) {
             return mk_pass("deadline");
         }
+        // 事实索引装不下被省略区域的全部事实：宁可 pass，也不静默丢信息。
+        if res.facts.index_overflow {
+            return mk_pass("fact_budget");
+        }
         if res.text.trim() == input_text.trim() {
             // 什么都没改（L1 无去重、或压缩放弃），直接放行，连守卫都不用跑。
             return mk_pass("no_change");
@@ -245,18 +255,21 @@ impl Engine {
                 total_bytes
             ));
         }
-        // 可见性判断必须用“最终会渲染出来的 facts 行”。
-        let visible_facts = render_facts(&facts);
+        // 可见性判断必须用“最终会渲染出来的 facts 行”，守卫内部就按这个渲染校验。
+        facts.notes.truncate(2);
         let g = guard(
             &cls.class,
             input_text,
             &res.text,
             facts,
-            &visible_facts,
+            index_budget,
             Some(deadline),
         );
         if !g.ok {
             return mk_pass(if g.timed_out { "deadline" } else { &g.reason });
+        }
+        if expired(deadline) {
+            return mk_pass("deadline");
         }
         let content = g.text.clone();
         if content.is_empty() || content.trim() == input_text.trim() {
@@ -323,6 +336,10 @@ impl Engine {
             },
             None => String::new(),
         };
+        // 落盘（stash）本身可能吃掉预算：超时同样要放行，不能让宿主等满硬超时。
+        if expired(deadline) {
+            return mk_pass("deadline");
+        }
         output = if stash_id.is_empty() {
             build("")
         } else {
@@ -372,8 +389,16 @@ impl Engine {
         // 命中缓存/统计的是“实际输出”的大小
         rec.saved_pct = pct;
         if shadow {
+            // 灰度：只记账不改写，但把 meta 带上（`shadow=true`），
+            // 否则调用方/统计看不到“这次本来能省多少”。
             return Outcome {
-                resp: Response::pass(),
+                resp: Response {
+                    v: VERSION,
+                    action: "pass".to_string(),
+                    output: None,
+                    meta: Some(meta),
+                    ..Default::default()
+                },
                 record: Some(rec),
                 cmd_hash: cmd_hash.clone(),
                 replaced: false,
@@ -459,6 +484,7 @@ impl Engine {
             exit_code: None,
             has_stash: false,
             deadline: None,
+            index_budget: (text.len()).clamp(8 * 1024, 1024 * 1024),
         };
         compress(class, text, &o)
     }

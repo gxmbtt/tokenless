@@ -1,4 +1,13 @@
-//! 分级压缩：L1 只做信息保持（去重），L2 做可逆省略（带省略标记与事实表）。
+//! 分级压缩：L1 只做信息保持（去重），L2 做**事实保留型**可逆省略。
+//!
+//! 准确率优先的约束（见 docs/eval.md §4）：
+//!
+//! 1. 被省略区域里的**唯一事实**不能只存在于 stash 里，必须出现在最终可见输出
+//!    或紧凑事实索引（`Facts::index`）中：错误/失败/告警行、用例名、`file:line`、
+//!    标识符/SHA、JSON/CSV 关键字段、搜索符号；
+//! 2. 事实索引有字符预算（`Options::index_budget`）。预算不够时**整体放行**，
+//!    绝不截断索引——`pass` 永远无损，比“看起来压了其实丢了”正确；
+//! 3. 全程线性：所有扫描都是单遍字节扫描，没有“输入超过 256KB 就换算法”的悬崖。
 //!
 //! 全部是纯函数：不读写磁盘、不访问网络、不调用模型。
 
@@ -14,13 +23,13 @@ use crate::util::*;
 pub fn compress(class: &str, text: &str, o: &Options) -> CompressResult {
     let lines = normalize_lines(text);
     let mut res = CompressResult {
-        text: join_lines(&lines),
         total_lines: lines.len(),
         kept_lines: lines.len(),
         level: o.level,
         ..Default::default()
     };
     if lines.is_empty() || o.level == 0 || o.expired() {
+        res.text = join_lines(&lines);
         return res;
     }
     res = match class {
@@ -73,15 +82,22 @@ fn l1_result(lines: &[String], o: &Options) -> CompressResult {
     }
 }
 
-/// 全量标识符扫描的输入上限：超过后只扫重要行。
-///
-/// 1MB 级别输出上，正则全量扫描是 p99 的主要成本；而大输出里的标识符
-/// 几乎都落在错误/汇总行上，逐行扫这些行既快又不丢关键信息。
-const GENERIC_SCAN_LIMIT: usize = 256 * 1024;
+/// 把事实索引挂到结果上。
+fn with_index(text: String, mut facts: Facts, l: Ledger, level: u8) -> CompressResult {
+    facts.index_overflow = l.overflow;
+    facts.index = l.into_vec();
+    CompressResult {
+        text,
+        facts,
+        level,
+        ..Default::default()
+    }
+}
 
-/// 从原文抽取错误行、标识符与文件位置，供恢复标记与守卫使用。
+/// 从原文抽取错误行、标识符与文件位置，供 facts 摘要使用。
 ///
-/// `important` 可传入已算好的重要行标记，避免重复跑正则（1MB 热路径关键）。
+/// 只扫“有界的重要行”（头 384 + 尾 128）：完整性由 `FactIndex` 保证，
+/// 这里只做摘要，所以不需要全量扫描，也就没有 256KB 附近的成本悬崖。
 fn harvest_facts(lines: &[String], important: Option<&[bool]>) -> Facts {
     let owned;
     let imp: &[bool] = match important {
@@ -92,35 +108,12 @@ fn harvest_facts(lines: &[String], important: Option<&[bool]>) -> Facts {
         }
     };
     let mut f = Facts::default();
-    for (i, l) in lines.iter().enumerate() {
-        // 重要行必然 is_important=true，所以只在其中检验“错误类”，减少正则调用。
-        if imp.get(i).copied().unwrap_or(false) && is_important_re(l) {
+    scan_important(lines, imp, |l, f| {
+        if is_important_re(l) {
             f.add_error(l);
         }
-    }
-    let total_len: usize = lines.iter().map(|l| l.len() + 1).sum();
-    if total_len <= GENERIC_SCAN_LIMIT {
-        let joined = lines.join("\n");
-        for m in extract_ids(&joined) {
-            f.add_id(&m);
-        }
-        for fp in extract_file_lines(&joined) {
-            f.add_file(&fp);
-        }
-    } else {
-        // 大输入只扫“有界的重要行”：头尾各采样一批。
-        // 逐条重要行都跑正则，在 4 万行搜索列表上会吃掉几十毫秒。
-        scan_important(lines, imp, |l, f| {
-            for m in extract_ids(l) {
-                f.add_id(&m);
-            }
-            for fp in extract_file_lines(l) {
-                f.add_file(&fp);
-            }
-        }, &mut f);
-    }
-    // 汇总计数只可能出现在汇总行上；同样限制扫描量。
-    scan_important(lines, imp, |l, f| {
+        scan_ids(l, |id| f.add_id(id));
+        scan_file_lines(l, |p| f.add_file(p));
         for c in fail_count_regex().captures_iter(l) {
             if let Some(n) = c.get(1) {
                 f.count("failed", atoi_safe(n.as_str()));
@@ -136,9 +129,6 @@ fn harvest_facts(lines: &[String], important: Option<&[bool]>) -> Facts {
 }
 
 /// 有界扫描重要行：前 384 条 + 后 128 条。
-///
-/// 头部覆盖构建报错，尾部覆盖测试/构建汇总；中间大段重复内容本来就不是
-/// 事实来源，全扫只会烧 CPU。
 fn scan_important<F>(lines: &[String], imp: &[bool], mut visit: F, f: &mut Facts)
 where
     F: FnMut(&str, &mut Facts),
@@ -169,76 +159,25 @@ where
     }
 }
 
-/// 被省略区域的事实统计（按行号索引，避免大输入上复制整段文本）。
+/// 把被省略行里的事实收进索引：错误/告警行整行、标识符/SHA、`file:line`。
 ///
-/// 与 `harvest_dropped` 语义一致，但只在输入较小时做全量标识符扫描：
-/// 1MB 级测试日志的“被省略区域”几乎全是进度/通过行，逐字节扫两遍正则
-/// 是 p99 的主要成本，而这类行里没有需要保留的标识符。
-fn harvest_dropped_lines(lines: &[String], idx: &[usize], f: &mut Facts, all_noise: bool) {
-    if idx.is_empty() {
-        return;
-    }
-    let picked: Vec<&String> = idx.iter().map(|i| &lines[*i]).collect();
-    if !all_noise {
-        for l in &picked {
-            if !looks_like_progress(l) && !is_pass_test_line(l) && is_important_re(l) {
-                f.add_error(l);
-            }
+/// 这是“唯一事实必须可见”的主力路径：只要某一行没进正文，它承载的事实
+/// 就必须在这里出现，否则上层会因为索引溢出而放行原文。
+fn omitted_facts(lines: &[String], dropped: &[usize], l: &mut Ledger, f: &mut Facts) {
+    for i in dropped {
+        if l.overflow {
+            return;
         }
-    }
-    let total_len: usize = picked.iter().map(|l| l.len() + 1).sum();
-    if total_len > GENERIC_SCAN_LIMIT {
-        return;
-    }
-    let joined = picked
-        .iter()
-        .map(|l| l.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    for m in extract_ids(&joined) {
-        f.add_id(&m);
-    }
-    for fp in extract_file_lines(&joined) {
-        f.add_file(&fp);
-    }
-}
-
-/// 只统计被省略区域的要点（按行号索引，避免复制整段文本）。
-///
-/// 大块被省略内容只做头尾采样：中间几乎全是同类匹配行，全量跑两条正则
-/// （尤其 file:line）在 1MB 上要几十毫秒。
-fn harvest_dropped_idx(lines: &[String], idx: &[usize], f: &mut Facts) {
-    if idx.is_empty() {
-        return;
-    }
-    let total: usize = idx.iter().map(|i| lines[*i].len() + 1).sum();
-    let mut sample: Vec<&str> = Vec::with_capacity(48);
-    if total <= GENERIC_SCAN_LIMIT {
-        sample.extend(idx.iter().map(|i| lines[*i].as_str()));
-    } else {
-        // 头 16 + 均匀 16 + 尾 16：只采样头尾会漏掉后段标识符。
-        for i in idx.iter().take(16) {
-            sample.push(lines[*i].as_str());
+        let line = &lines[*i];
+        if line.trim().is_empty() {
+            continue;
         }
-        let step = (idx.len() / 16).max(1);
-        for i in idx.iter().step_by(step).take(16) {
-            sample.push(lines[*i].as_str());
+        if is_important_re(line) {
+            l.push(line);
+            f.add_error(line);
         }
-        for i in idx.iter().rev().take(16).rev() {
-            sample.push(lines[*i].as_str());
-        }
-    }
-    for l in &sample {
-        if !looks_like_progress(l) && !is_pass_test_line(l) && is_important_re(l) {
-            f.add_error(l);
-        }
-    }
-    let joined = sample.join("\n");
-    for m in extract_ids(&joined) {
-        f.add_id(&m);
-    }
-    for fp in extract_file_lines(&joined) {
-        f.add_file(&fp);
+        scan_ids(line, |id| l.push(id));
+        scan_file_lines(line, |p| l.push(p));
     }
 }
 
@@ -284,81 +223,55 @@ fn compress_test(lines: &[String], o: &Options) -> CompressResult {
         }
         imp[i] = is_important(l);
     }
-    let drop_pass = pass_count > 20;
-    let mut dropped_idx: Vec<usize> = Vec::new();
-    for (i, _) in lines.iter().enumerate() {
-        if flags[i] != 0 {
-            dropped_idx.push(i);
-        }
-    }
-    // 直接在全量行上选“头 + 重要行 + 尾”：全是通过行时也要留下文件头与汇总，
-    // 不能因为“过滤后没有重要行”就整段放行（旧实现会因此 pass）。
-    let (out, _kept) = if drop_pass {
-        let Some(sel) = select_important(lines, &imp, 3, 8, 15, o.max_lines) else {
-            return l1_result(lines, o);
-        };
-        sel
-    } else {
-        let mut filtered: Vec<String> = Vec::with_capacity(lines.len());
-        for (i, l) in lines.iter().enumerate() {
-            if flags[i] != NOISE_PROGRESS {
-                filtered.push(l.clone());
-            }
-        }
-        if o.dedupe {
-            filtered = fold_adjacent(&filtered).0;
-        }
-        let imp_f = mark_important(&filtered);
-        let Some(sel) = select_important(&filtered, &imp_f, 3, 8, 15, o.max_lines) else {
-            return l1_result(lines, o);
-        };
-        sel
+    let Some(keep) = select_mask(lines, &imp, 3, 8, 15, o.max_lines) else {
+        return l1_result(lines, o);
     };
+
+    // 被省略区域的事实：用例名（区间编码）+ 标识符 + file:line + 错误行。
+    let mut l = Ledger::new(o.index_budget);
+    let mut names: Vec<&str> = Vec::with_capacity(pass_count.min(4096));
+    let mut dropped: Vec<usize> = Vec::with_capacity(n / 2);
+    for (i, line) in lines.iter().enumerate() {
+        if keep[i] {
+            continue;
+        }
+        dropped.push(i);
+        if l.overflow {
+            continue;
+        }
+        if flags[i] == NOISE_PASS {
+            if let Some(nm) = test_name_ref(line) {
+                names.push(nm);
+            }
+        } else if flags[i] == 0 && is_important_re(line) {
+            l.push(line);
+        }
+        scan_ids(line, |id| l.push(id));
+        scan_file_lines(line, |p| l.push(p));
+    }
+    // 逐条用例名不可能全量逐字可见（3000 个名字比原文还贵），但可以**无损**地
+    // 编码成「前缀 + 数字区间」，模型照样知道每个用例名存在，也照样能定位。
+    if !names.is_empty() {
+        l.push_block(&encode_name_runs(&names, o.index_budget / 2));
+    }
+
     let mut facts = harvest_facts(lines, Some(&imp));
-    if drop_pass {
+    if pass_count > 20 {
         facts.count("passing_lines_omitted", pass_count as i64);
         if let Some(last) = lines
             .iter()
             .rev()
             .find(|l| is_pass_test_line(l))
-            .and_then(|l| test_name(l))
+            .and_then(|l| test_name_ref(l))
         {
-            facts.notes.push(format!("last_test={last}"));
-        }
-        // 逐条用例名不可能全量可见（3000 个名字比原文还贵），但要在 facts 里
-        // 给出头/尾/均匀采样的可见摘要，模型不 retrieve 也知道跑了哪些用例。
-        let names: Vec<String> = dropped_idx
-            .iter()
-            .filter(|i| flags[**i] == NOISE_PASS)
-            .filter_map(|i| test_name(&lines[*i]))
-            .collect();
-        if !names.is_empty() {
-            // 12 个均匀采样 + 头尾：约 200~300 字符，能在 900 字符 facts 预算内，
-            // 让模型不 retrieve 也能看到“跑了哪些用例”的代表性样本。
-            let mut sample: Vec<String> = Vec::new();
-            for i in [0usize, 1] {
-                if let Some(n) = names.get(i) {
-                    sample.push(truncate_chars(n, 40));
-                }
-            }
-            let step = (names.len() / 8).max(1);
-            for i in (0..names.len()).step_by(step).take(8) {
-                sample.push(truncate_chars(&names[i], 40));
-            }
-            for i in names.len().saturating_sub(2)..names.len() {
-                sample.push(truncate_chars(&names[i], 40));
-            }
-            sample.dedup();
-            facts.notes.push(format!("tests={}", sample.join(",")));
+            facts.notes.push(format!("last_test={}", truncate_chars(last, 60)));
         }
     }
-    harvest_dropped_lines(lines, &dropped_idx, &mut facts, true);
-    CompressResult {
-        text: join_lines(&out),
-        facts,
-        level: 2,
-        ..Default::default()
+    if !names.is_empty() {
+        facts.count("test_names_indexed", names.len() as i64);
     }
+    let text = join_lines(&render_selection(lines, &keep));
+    with_index(text, facts, l, 2)
 }
 
 // ---- 构建输出 ----
@@ -376,14 +289,14 @@ const BUILD_NOISE_PREFIXES: [&str; 20] = [
     "resolving ",
     "collecting ",
     "creating virtualenv",
-    "requirement already satisfied",
-    "already downloaded",
     "using cached",
     "progress ",
     "npm http ",
     "npm warn deprecated",
     "go: downloading ",
     "go: finding ",
+    "go: extracting ",
+    "yarn add ",
 ];
 
 fn is_build_noise(line: &str) -> bool {
@@ -394,18 +307,16 @@ fn is_build_noise(line: &str) -> bool {
     looks_like_progress(line)
 }
 
-fn collapse_noise_runs(
-    lines: &[String],
-    imp: &[bool],
-    min_run: usize,
-) -> (Vec<String>, usize, Vec<usize>) {
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut removed = 0usize;
-    let mut dropped: Vec<usize> = Vec::new();
+fn compress_build(lines: &[String], o: &Options) -> CompressResult {
+    let imp = mark_important(lines);
+    let Some(mut keep) = select_mask(lines, &imp, 1, 10, 20, o.max_lines) else {
+        return l1_result(lines, o);
+    };
+    // 长段安装/下载噪声强制省略；短段保留（避免输出全是省略标记）。
+    let mut noise_omitted = 0usize;
     let mut i = 0usize;
     while i < lines.len() {
         if imp[i] || !is_build_noise(&lines[i]) {
-            out.push(lines[i].clone());
             i += 1;
             continue;
         }
@@ -413,75 +324,97 @@ fn collapse_noise_runs(
         while j < lines.len() && !imp[j] && is_build_noise(&lines[j]) {
             j += 1;
         }
-        let n = j - i;
-        if n >= min_run {
-            out.push(format!(
-                "… {} build log lines omitted ({} … {})",
-                n,
-                truncate_chars(lines[i].trim(), 40),
-                truncate_chars(lines[j - 1].trim(), 40)
-            ));
-            removed += n;
-            dropped.extend(i..j);
-        } else {
-            out.extend(lines[i..j].iter().cloned());
+        if j - i >= 8 {
+            for k in i..j {
+                if keep[k] {
+                    keep[k] = false;
+                }
+            }
+            noise_omitted += j - i;
         }
         i = j;
     }
-    (out, removed, dropped)
-}
-
-fn compress_build(lines: &[String], o: &Options) -> CompressResult {
-    let out = if o.dedupe {
-        fold_adjacent(lines).0
-    } else {
-        lines.to_vec()
-    };
-    let imp = mark_important(&out);
-    let (mut collapsed, collapsed_count, dropped) = collapse_noise_runs(&out, &imp, 8);
-    if o.dedupe {
-        collapsed = fold_adjacent(&collapsed).0;
+    let mut dropped: Vec<usize> = Vec::new();
+    for (i, kept) in keep.iter().enumerate() {
+        if !kept {
+            dropped.push(i);
+        }
     }
-    let imp2 = mark_important(&collapsed);
-    let Some((sel, _kept)) = select_important(&collapsed, &imp2, 1, 10, 20, o.max_lines) else {
-        return l1_result(lines, o);
-    };
-    let mut facts = harvest_facts(&out, Some(&imp));
-    if collapsed_count > 0 {
-        facts.count("noise_lines_omitted", collapsed_count as i64);
-        // 安装/下载日志里的 SHA、版本号常在被省略区域，采样进 facts。
-        harvest_dropped_idx(&out, &dropped, &mut facts);
+    let mut facts = harvest_facts(lines, Some(&imp));
+    if noise_omitted > 0 {
+        facts.count("noise_lines_omitted", noise_omitted as i64);
     }
-    CompressResult {
-        text: join_lines(&sel),
-        facts,
-        level: 2,
-        ..Default::default()
-    }
+    let mut l = Ledger::new(o.index_budget);
+    omitted_facts(lines, &dropped, &mut l, &mut facts);
+    let text = join_lines(&render_selection(lines, &keep));
+    with_index(text, facts, l, 2)
 }
 
 // ---- 日志输出 ----
 
 fn compress_log(lines: &[String], o: &Options) -> CompressResult {
     let imp = mark_important(lines);
-    let (mut folded, folded_count) = fold_templates(lines, &imp, 3);
-    if o.dedupe {
-        folded = fold_adjacent(&folded).0;
-    }
+    let (folded, src, folded_away) = fold_templates_idx(lines, &imp, 3);
     let imp2 = mark_important(&folded);
-    let Some((sel, _kept)) = select_important(&folded, &imp2, 1, 15, 20, o.max_lines) else {
+    let Some(keep) = select_mask(&folded, &imp2, 1, 15, 20, o.max_lines) else {
         return l1_result(lines, o);
     };
+    // 映射回原始行号：被折叠或被选行丢弃的原始行都要进事实索引。
+    let mut keep_src = vec![false; lines.len()];
+    for (k, s) in src.iter().enumerate() {
+        if keep[k] {
+            keep_src[*s] = true;
+        }
+    }
+    for i in folded_away {
+        keep_src[i] = false;
+    }
+    let mut dropped: Vec<usize> = Vec::new();
+    for (i, kept) in keep_src.iter().enumerate() {
+        if !kept {
+            dropped.push(i);
+        }
+    }
     let mut facts = harvest_facts(lines, Some(&imp));
+    let folded_count = lines.len().saturating_sub(folded.len());
     if folded_count > 0 {
         facts.count("duplicate_lines_folded", folded_count as i64);
     }
-    CompressResult {
-        text: join_lines(&sel),
-        facts,
-        level: 2,
-        ..Default::default()
+    let mut l = Ledger::new(o.index_budget);
+    omitted_facts(lines, &dropped, &mut l, &mut facts);
+    with_index(join_lines(&folded), facts, l, 2)
+}
+
+/// 折叠连续同模板行，并保留输出行到原始行号的映射（事实索引需要）。
+pub fn fold_templates_idx(
+    lines: &[String],
+    important: &[bool],
+    min_run: usize,
+) -> (Vec<String>, Vec<usize>, Vec<usize>) {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut src: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut away: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = template(&lines[i]);
+        let mut j = i + 1;
+        while j < lines.len() && template(&lines[j]) == t && !important[j] {
+            j += 1;
+        }
+        let n = j - i;
+        if n >= min_run && !lines[i].trim().is_empty() {
+            out.push(format!("{} [×{}]", lines[i], n));
+            src.push(i);
+            away.extend(i + 1..j);
+        } else {
+            for (k, l) in lines[i..j].iter().enumerate() {
+                out.push(l.clone());
+                src.push(i + k);
+            }
+        }
+        i = j;
     }
+    (out, src, away)
 }
 
 // ---- HTML ----
@@ -575,6 +508,7 @@ fn html_to_text(s: &str) -> String {
 struct JsonTruncator<'a> {
     max: usize,
     facts: &'a mut Facts,
+    ledger: &'a mut Ledger,
 }
 
 impl JsonTruncator<'_> {
@@ -592,10 +526,15 @@ impl JsonTruncator<'_> {
                     .map(|i| self.walk(i, depth + 1))
                     .collect();
                 for item in &items[self.max..] {
+                    // 被省略记录的关键字段：逐字可见，而不是只能 retrieve。
+                    json_pairs_into(&item.to_string(), self.ledger);
                     if let Ok(b) = serde_json::to_string(item) {
                         for id in extract_ids(&b) {
                             self.facts.add_id(&id);
                         }
+                    }
+                    if self.ledger.overflow {
+                        break;
                     }
                 }
                 let mut marker = Map::new();
@@ -636,18 +575,15 @@ fn compress_json(lines: &[String], o: &Options) -> CompressResult {
         return l1_result(lines, o);
     };
     let mut facts = Facts::default();
+    let mut ledger = Ledger::new(o.index_budget);
     let mut tr = JsonTruncator {
         max: o.max_items,
         facts: &mut facts,
+        ledger: &mut ledger,
     };
     v = tr.walk(&v, 0);
     match serde_json::to_string(&v) {
-        Ok(text) => CompressResult {
-            text,
-            facts,
-            level: 2,
-            ..Default::default()
-        },
+        Ok(text) => with_index(text, facts, ledger, 2),
         Err(_) => l1_result(lines, o),
     }
 }
@@ -726,40 +662,159 @@ fn truncate_json_array(raw: &str, o: &Options) -> Option<CompressResult> {
     let omitted = count - keep;
     let prefix = &text[..ends[keep - 1]];
 
-    // 被省略区域的标识符要尽量可见：从“头 8 + 均匀 8 + 尾 8”条记录里取样，
-    // 比只看头 32KB 更能覆盖后段；总量仍受 facts 的 24 个 id 上限约束。
-    let mut picks: Vec<usize> = Vec::with_capacity(24);
-    // 头 16 条（“第 33 条起”的探针都能看到）+ 均匀 4 + 尾 4。
-    for r in keep..(keep + 16).min(count) {
-        picks.push(r);
-    }
-    let step = ((count - keep) / 4).max(1);
-    for r in (keep..count).step_by(step).take(4) {
-        picks.push(r);
-    }
-    for r in count.saturating_sub(4).max(keep)..count {
-        picks.push(r);
-    }
-    picks.sort_unstable();
-    picks.dedup();
     let mut facts = Facts::default();
-    'outer: for r in picks {
-        for id in extract_ids(&text[starts[r]..ends[r]]) {
-            facts.add_id(&id);
-            if facts.identifiers.len() >= 24 {
-                break 'outer;
-            }
+    let mut ledger = Ledger::new(o.index_budget);
+    for r in keep..count {
+        if ledger.overflow || o.expired() {
+            break;
         }
+        let rec = &text[starts[r]..ends[r]];
+        // 关键字段逐字可见（`id=33 sha=…`），重复取值自动去重。
+        json_pairs_into(rec, &mut ledger);
+        scan_ids(rec, |id| facts.add_id(id));
     }
     facts.count("items_kept", keep as i64);
     facts.count("items_omitted", omitted as i64);
 
-    Some(CompressResult {
-        text: format!("{prefix},\n{{\"_tokenless_omitted\":{omitted}}}]"),
+    Some(with_index(
+        format!("{prefix},\n{{\"_tokenless_omitted\":{omitted}}}]"),
         facts,
-        level: 2,
-        ..Default::default()
-    })
+        ledger,
+        2,
+    ))
+}
+
+/// 扫描一条 JSON 记录里的标量字段，把 `key=value`（嵌套用 `a.b=`）推进事实索引。
+///
+/// 手写字节扫描（不解析成 `Value`）：1MB 数组里几千条记录逐条真解析要十几毫秒，
+/// 而这里只需要“字段名 + 标量值”，线性扫一遍即可。数组元素与嵌套对象都要展开，
+/// 否则 `tickets: ["#4800"]`、`meta.region` 这类关键事实会被静默丢掉。
+fn json_pairs_into(s: &str, l: &mut Ledger) {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut emitted = 0usize;
+    json_walk(s, b, &mut i, "", 0, l, &mut emitted);
+}
+
+fn json_skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn json_walk(
+    s: &str,
+    b: &[u8],
+    i: &mut usize,
+    path: &str,
+    depth: usize,
+    l: &mut Ledger,
+    emitted: &mut usize,
+) {
+    if depth > 4 || *emitted >= 12 || l.overflow {
+        return;
+    }
+    json_skip_ws(b, i);
+    if *i >= b.len() {
+        return;
+    }
+    match b[*i] {
+        b'{' => {
+            *i += 1;
+            loop {
+                json_skip_ws(b, i);
+                if *i >= b.len() || b[*i] == b'}' {
+                    *i += 1;
+                    return;
+                }
+                let Some((key, next)) = read_json_string(s, *i) else {
+                    return;
+                };
+                *i = next;
+                json_skip_ws(b, i);
+                if *i >= b.len() || b[*i] != b':' {
+                    return;
+                }
+                *i += 1;
+                let child = if path.is_empty() {
+                    key
+                } else {
+                    format!("{path}.{key}")
+                };
+                json_walk(s, b, i, &child, depth + 1, l, emitted);
+                json_skip_ws(b, i);
+                if *i < b.len() && b[*i] == b',' {
+                    *i += 1;
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            loop {
+                json_skip_ws(b, i);
+                if *i >= b.len() || b[*i] == b']' {
+                    *i += 1;
+                    return;
+                }
+                json_walk(s, b, i, path, depth + 1, l, emitted);
+                json_skip_ws(b, i);
+                if *i < b.len() && b[*i] == b',' {
+                    *i += 1;
+                }
+            }
+        }
+        b'"' => {
+            let Some((val, next)) = read_json_string(s, *i) else {
+                return;
+            };
+            *i = next;
+            l.push(&format!("{}={}", path, truncate_chars(&val, 40)));
+            *emitted += 1;
+        }
+        _ => {
+            let start = *i;
+            while *i < b.len() && !matches!(b[*i], b',' | b'}' | b']' | b' ' | b'\n' | b'\t') {
+                *i += 1;
+            }
+            if *i > start && !path.is_empty() {
+                l.push(&format!("{}={}", path, &s[start..*i]));
+                *emitted += 1;
+            }
+        }
+    }
+}
+
+/// 读一个 JSON 字符串字面量，返回（内容，结束偏移）。
+fn read_json_string(s: &str, start: usize) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    let mut i = start + 1;
+    let mut out = String::new();
+    let mut esc = false;
+    while i < b.len() {
+        let c = b[i];
+        if esc {
+            esc = false;
+            match c {
+                b'n' => out.push('\n'),
+                b't' => out.push('\t'),
+                _ => out.push(c as char),
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\\' => esc = true,
+            b'"' => return Some((out, i + 1)),
+            _ => {
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 // ---- CSV ----
@@ -781,41 +836,73 @@ fn compress_csv(lines: &[String], o: &Options) -> CompressResult {
         return l1_result(lines, o);
     }
     let mut out: Vec<String> = Vec::with_capacity(head + tail + 2);
-    out.push(header);
+    out.push(header.clone());
     out.extend(lines[1..1 + head].iter().cloned());
     out.push(format!("# tokenless: {omitted} rows omitted"));
     out.extend(lines[omitted_end..].iter().cloned());
 
-    // 同样按“头 8 + 均匀 8 + 尾 8”采样被省略行，而不是只取最前面 24 行。
+    // 关键字段：主键列（第 1 列）+ 名字像 id/sha/hash/uuid 的列。
+    let cols = csv_key_cols(&header);
+    let mut ledger = Ledger::new(o.index_budget);
     let mut facts = Facts::default();
-    let mut picks: Vec<usize> = Vec::with_capacity(24);
-    // 头 16 行（“第 16 行之后”的探针）+ 均匀 4 + 尾 4。
-    for r in omitted_start..(omitted_start + 16).min(omitted_end) {
-        picks.push(r);
-    }
-    let step = (omitted / 4).max(1);
-    for r in (omitted_start..omitted_end).step_by(step).take(4) {
-        picks.push(r);
-    }
-    for r in omitted_end.saturating_sub(4).max(omitted_start)..omitted_end {
-        picks.push(r);
-    }
-    picks.sort_unstable();
-    picks.dedup();
-    for r in picks {
-        let first = lines[r].split(',').next().unwrap_or("");
-        let first = first.trim().trim_matches('"');
-        if !first.is_empty() && first.chars().count() <= 40 {
-            facts.add_id(first);
+    for r in omitted_start..omitted_end {
+        if ledger.overflow || o.expired() {
+            break;
         }
+        ledger.push(&csv_key_fields(&lines[r], &cols));
     }
     facts.count("rows_omitted", omitted as i64);
-    CompressResult {
-        text: join_lines(&out),
-        facts,
-        level: 2,
-        ..Default::default()
+    with_index(join_lines(&out), facts, ledger, 2)
+}
+
+/// 从表头解析“关键列”：第 0 列 + 名字像标识符的列。
+fn csv_key_cols(header: &str) -> Vec<usize> {
+    let mut cols = vec![0usize];
+    for (i, name) in header.split(',').enumerate() {
+        if i == 0 {
+            continue;
+        }
+        let n = name.trim().trim_matches('"').to_lowercase();
+        let id_like = n == "id"
+            || n == "sha"
+            || n == "hash"
+            || n == "uuid"
+            || n == "key"
+            || n == "token"
+            || n == "code"
+            || n == "ref"
+            || n.ends_with("_id")
+            || n.ends_with("_sha")
+            || n.ends_with("_hash")
+            || n.starts_with("id_");
+        if id_like {
+            cols.push(i);
+        }
     }
+    cols
+}
+
+fn csv_key_fields(row: &str, cols: &[usize]) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(cols.len());
+    let mut idx = 0usize;
+    let mut next_col = 0usize;
+    let mut start = 0usize;
+    // 单遍切列，只取需要的列。
+    for (i, ch) in row.char_indices() {
+        if ch != ',' {
+            continue;
+        }
+        if next_col < cols.len() && cols[next_col] == idx {
+            parts.push(row[start..i].trim().trim_matches('"'));
+            next_col += 1;
+        }
+        idx += 1;
+        start = i + 1;
+    }
+    if next_col < cols.len() && cols[next_col] == idx {
+        parts.push(row[start..].trim().trim_matches('"'));
+    }
+    parts.join(",")
 }
 
 // ---- 搜索结果列表 ----
@@ -825,23 +912,30 @@ struct SearchGroup {
     indexes: Vec<usize>,
 }
 
-fn split_search_line(line: &str) -> Option<String> {
+/// 拆出 `file:line[:col]: content` 的三段。
+fn search_parts(line: &str) -> Option<(&str, &str, &str)> {
     if line.trim().is_empty() {
         return None;
     }
-    if let Some(i) = line.find(':') {
-        if i > 0 {
-            let rest = &line[i + 1..];
-            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if digits > 0 && crate::classify::looks_like_path(&line[..i]) {
-                return Some(line[..i].to_string());
-            }
+    let i = line.find(':')?;
+    if i == 0 || !crate::classify::looks_like_path(&line[..i]) {
+        return None;
+    }
+    let rest = &line[i + 1..];
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let line_no = &rest[..digits];
+    let mut tail = &rest[digits..];
+    // 可选 `:col`
+    if let Some(stripped) = tail.strip_prefix(':') {
+        let c = stripped.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if c > 0 {
+            tail = &stripped[c..];
         }
     }
-    if crate::classify::looks_like_path(line) && !line.contains(' ') {
-        return Some(line.to_string());
-    }
-    None
+    Some((&line[..i], line_no, tail))
 }
 
 fn compress_search(lines: &[String], o: &Options) -> CompressResult {
@@ -849,19 +943,19 @@ fn compress_search(lines: &[String], o: &Options) -> CompressResult {
         return l1_result(lines, o);
     }
     let mut groups: Vec<SearchGroup> = Vec::new();
-    let mut index: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let mut free: Vec<usize> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
-        match split_search_line(l) {
-            Some(file) => {
-                let gi = match index.get(&file) {
+        match search_parts(l) {
+            Some((file, _, _)) => {
+                let gi = match index.get(file) {
                     Some(gi) => *gi,
                     None => {
                         groups.push(SearchGroup {
-                            file: file.clone(),
+                            file: file.to_string(),
                             indexes: Vec::new(),
                         });
-                        index.insert(file.clone(), groups.len() - 1);
+                        index.insert(file, groups.len() - 1);
                         groups.len() - 1
                     }
                 };
@@ -879,7 +973,7 @@ fn compress_search(lines: &[String], o: &Options) -> CompressResult {
         keep[*i] = true;
     }
     let mut facts = Facts::default();
-    let mut dropped: Vec<usize> = Vec::new();
+    let mut ledger = Ledger::new(o.index_budget);
     let mut matches_kept = 0usize;
     let mut matches_dropped = 0usize;
     let mut files_dropped = 0usize;
@@ -887,7 +981,6 @@ fn compress_search(lines: &[String], o: &Options) -> CompressResult {
         if gi >= max_files {
             files_dropped += 1;
             matches_dropped += g.indexes.len();
-            dropped.extend(g.indexes.iter().copied());
             continue;
         }
         for (k, idx) in g.indexes.iter().enumerate() {
@@ -897,20 +990,58 @@ fn compress_search(lines: &[String], o: &Options) -> CompressResult {
                 matches_kept += 1;
             } else {
                 matches_dropped += 1;
-                dropped.push(*idx);
             }
         }
         facts.add_file(&g.file);
     }
-    harvest_dropped_idx(lines, &dropped, &mut facts);
-    // 被省略的匹配行给几条可见样例（符号名通常在行内，不是 id）。
-    if !dropped.is_empty() {
-        let sample: Vec<String> = dropped
-            .iter()
-            .take(4)
-            .map(|i| truncate_chars(lines[*i].trim(), 70))
-            .collect();
-        facts.notes.push(format!("omitted={}", sample.join(" | ")));
+    // 被省略的匹配行：按文件分组进索引（`src/x.rs: 14:foo 15:bar …`）。
+    // 同一文件的匹配共用一次文件路径；按文件而不是按行序分组，保证每个文件
+    // 只产生 ceil(n/8) 条索引，而不是每条匹配一条。分块复用同一个缓冲区，
+    // 1MB 搜索列表（约 2 万条匹配）不做两万次小分配。
+    let mut buf = String::with_capacity(160);
+    let mut entries;
+    for g in &groups {
+        buf.clear();
+        buf.push_str(&g.file);
+        buf.push_str(": ");
+        entries = 0;
+        for idx in &g.indexes {
+            if ledger.overflow || o.expired() {
+                break;
+            }
+            let line = &lines[*idx];
+            if !keep[*idx] {
+                if let Some((line_no, tail)) = search_line_tail(line) {
+                    let sym = longest_symbol(tail).unwrap_or_else(|| tail.trim()).trim();
+                    if entries > 0 {
+                        buf.push(' ');
+                    }
+                    buf.push_str(line_no);
+                    buf.push(':');
+                    if sym.len() <= 40 {
+                        buf.push_str(sym);
+                    } else {
+                        for ch in sym.chars().take(40) {
+                            buf.push(ch);
+                        }
+                        buf.push('…');
+                    }
+                    entries += 1;
+                }
+                // 重要匹配行在选行阶段已经被强制保留（`keep`），这里只剩标识符。
+                scan_ids(line, |id| ledger.push(id));
+            }
+            if entries >= 8 {
+                ledger.push(&buf);
+                buf.clear();
+                buf.push_str(&g.file);
+                buf.push_str(": ");
+                entries = 0;
+            }
+        }
+        if entries > 0 {
+            ledger.push(&buf);
+        }
     }
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut omitted_run = 0usize;
@@ -938,16 +1069,29 @@ fn compress_search(lines: &[String], o: &Options) -> CompressResult {
     }
     facts.count("matches_kept", matches_kept as i64);
     facts.count("matches_omitted", matches_dropped as i64);
-    CompressResult {
-        text: join_lines(&out),
-        facts,
-        level: 2,
-        ..Default::default()
+    with_index(join_lines(&out), facts, ledger, 2)
+}
+
+/// 取出 `行号` 与其后的内容（已知这一行是 `file:line: content` 形态时更省）。
+fn search_line_tail(line: &str) -> Option<(&str, &str)> {
+    let i = line.find(':')?;
+    let rest = &line[i + 1..];
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
     }
+    let line_no = &rest[..digits];
+    let mut tail = &rest[digits..];
+    if let Some(stripped) = tail.strip_prefix(':') {
+        let c = stripped.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if c > 0 {
+            tail = &stripped[c..];
+        }
+    }
+    Some((line_no, tail))
 }
 
 // ---- git ----
-
 fn compress_git_status(lines: &[String], o: &Options) -> CompressResult {
     if o.level < 2 {
         return l1_result(lines, o);
@@ -1009,12 +1153,14 @@ fn compress_git_log(lines: &[String], o: &Options) -> CompressResult {
     let tail_commits = 5usize;
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut facts = Facts::default();
+    let mut ledger = Ledger::new(o.index_budget);
     out.extend(lines[..commits[keep_commits]].iter().cloned());
     let omitted = commits[commits.len() - tail_commits] - commits[keep_commits];
     for i in keep_commits..commits.len() - tail_commits {
         let sha = lines[commits[i]].trim_start_matches("commit ").trim();
         if let Some(first) = sha.split_whitespace().next() {
             facts.add_id(first);
+            ledger.push(first);
         }
     }
     out.push(format!(
@@ -1027,28 +1173,7 @@ fn compress_git_log(lines: &[String], o: &Options) -> CompressResult {
         (commits.len() - keep_commits - tail_commits) as i64,
     );
     facts.count("lines_omitted", omitted as i64);
-    CompressResult {
-        text: join_lines(&out),
-        facts,
-        level: 2,
-        ..Default::default()
-    }
-}
-
-fn flush_context(out: &mut Vec<String>, context: &mut Vec<String>, omitted: &mut usize) {
-    if context.is_empty() {
-        return;
-    }
-    if context.len() <= 8 {
-        out.extend(context.drain(..));
-        return;
-    }
-    out.extend(context[..3].iter().cloned());
-    let cut = context.len() - 6;
-    *omitted += cut;
-    out.push(format!("… {cut} context lines omitted …"));
-    out.extend(context[context.len() - 3..].iter().cloned());
-    context.clear();
+    with_index(join_lines(&out), facts, ledger, 2)
 }
 
 fn compress_diff(lines: &[String], o: &Options) -> CompressResult {
@@ -1057,8 +1182,10 @@ fn compress_diff(lines: &[String], o: &Options) -> CompressResult {
     }
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut context: Vec<String> = Vec::with_capacity(32);
+    let mut context_src: Vec<usize> = Vec::with_capacity(32);
     let mut omitted = 0usize;
-    for l in lines {
+    let mut omitted_src: Vec<usize> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
         let is_diff_line = l.starts_with("@@")
             || l.starts_with("diff ")
             || l.starts_with("index ")
@@ -1068,13 +1195,14 @@ fn compress_diff(lines: &[String], o: &Options) -> CompressResult {
             || l.starts_with('+')
             || l.starts_with('-');
         if is_diff_line {
-            flush_context(&mut out, &mut context, &mut omitted);
+            flush_context_src(&mut out, &mut context, &mut omitted, &mut context_src, &mut omitted_src);
             out.push(l.clone());
         } else {
             context.push(l.clone());
+            context_src.push(i);
         }
     }
-    flush_context(&mut out, &mut context, &mut omitted);
+    flush_context_src(&mut out, &mut context, &mut omitted, &mut context_src, &mut omitted_src);
     if out.len() >= lines.len() {
         return l1_result(lines, o);
     }
@@ -1082,10 +1210,33 @@ fn compress_diff(lines: &[String], o: &Options) -> CompressResult {
     if omitted > 0 {
         facts.count("context_lines_omitted", omitted as i64);
     }
-    CompressResult {
-        text: join_lines(&out),
-        facts,
-        level: 2,
-        ..Default::default()
+    let mut ledger = Ledger::new(o.index_budget);
+    omitted_facts(lines, &omitted_src, &mut ledger, &mut facts);
+    with_index(join_lines(&out), facts, ledger, 2)
+}
+
+/// 与 `flush_context` 相同，但同时记录被省略行的原始行号（事实索引要用）。
+fn flush_context_src(
+    out: &mut Vec<String>,
+    context: &mut Vec<String>,
+    omitted: &mut usize,
+    src: &mut Vec<usize>,
+    omitted_src: &mut Vec<usize>,
+) {
+    if context.is_empty() {
+        return;
     }
+    if context.len() <= 8 {
+        out.extend(context.drain(..));
+        src.clear();
+        return;
+    }
+    out.extend(context[..3].iter().cloned());
+    let cut = context.len() - 6;
+    *omitted += cut;
+    omitted_src.extend(src[3..3 + cut].iter().copied());
+    out.push(format!("… {cut} context lines omitted …"));
+    out.extend(context[context.len() - 3..].iter().cloned());
+    context.clear();
+    src.clear();
 }

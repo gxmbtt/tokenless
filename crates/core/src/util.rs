@@ -418,6 +418,21 @@ pub fn select_important(
     tail: usize,
     max: usize,
 ) -> Option<(Vec<String>, usize)> {
+    let keep = select_mask(lines, important, context, head, tail, max)?;
+    let kept = keep.iter().filter(|v| **v).count();
+    Some((render_selection(lines, &keep), kept))
+}
+
+/// 选行结果掩码（`true` = 保留）。裁剪逻辑与 `select_important` 完全一致，
+/// 差别只在于把掩码交给调用方，好让它知道**哪些行被省略了**（事实索引要用）。
+pub fn select_mask(
+    lines: &[String],
+    important: &[bool],
+    context: usize,
+    head: usize,
+    tail: usize,
+    max: usize,
+) -> Option<Vec<bool>> {
     let n = lines.len();
     let mut keep = vec![false; n];
     mark_range(&mut keep, 0, head as isize - 1);
@@ -449,6 +464,11 @@ pub fn select_important(
     if max > 0 && kept > max * 2 {
         return None;
     }
+    Some(keep)
+}
+
+/// 按掩码渲染正文，被省略的连续段换成 `… N lines omitted …`。
+pub fn render_selection(lines: &[String], keep: &[bool]) -> Vec<String> {
     let mut text = String::new();
     let mut omitted = 0usize;
     for (idx, line) in lines.iter().enumerate() {
@@ -467,7 +487,7 @@ pub fn select_important(
         text.push_str(&format!("… {omitted} lines omitted …\n"));
     }
     let trimmed = text.trim_end_matches('\n').to_string();
-    Some((split_lines(&trimmed), kept))
+    split_lines(&trimmed)
 }
 
 /// 归一化一行（时间戳、UUID、十六进制、数字、耗时），用于模板折叠。
@@ -550,6 +570,256 @@ pub fn extract_file_lines(s: &str) -> Vec<String> {
         .collect()
 }
 
+fn hex_at(b: &[u8], i: usize) -> usize {
+    let mut j = i;
+    while j < b.len() && (b[j].is_ascii_digit() || (b'a'..=b'f').contains(&b[j])) {
+        j += 1;
+    }
+    j
+}
+
+/// 手工扫描标识符（SHA、UUID、`#1234` 工单号），与 `id_re` 等价但不跑正则。
+///
+/// 1MB 文本上正则全量扫描是 p99 的主要成本之一；这里是纯字节线性扫描，
+/// 且**不做分配**（把命中的切片交给回调），供事实索引使用。
+pub fn scan_ids<F: FnMut(&str)>(s: &str, mut visit: F) {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'#' {
+            let start = i + 1;
+            let mut k = start;
+            while k < b.len() && b[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k - start >= 2 && (start == 0 || !is_word_byte(b[start - 1])) {
+                visit(&s[i..k]);
+            }
+            i = if k > i { k } else { i + 1 };
+            continue;
+        }
+        if (c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            // 前一个字节是单词字符时，runs 从单词中间开始，不可能是一个标识符。
+            && (i == 0 || !is_word_byte(b[i - 1]))
+        {
+            let end = hex_at(b, i);
+            let len = end - i;
+            if (7..=40).contains(&len) && (end == b.len() || !is_word_byte(b[end])) {
+                // UUID 形态：8-4-4-4-12，整段可见比只给前 8 位有用。
+                if let Some(u) = uuid_from(&s[i..], i, b) {
+                    visit(u.0);
+                    i = u.1;
+                    continue;
+                }
+                visit(&s[i..end]);
+                i = end;
+                continue;
+            }
+            i = if end > i { end } else { i + 1 };
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// 从 `i` 起尝试识别 UUID（8-4-4-4-12），返回（切片，结束偏移）。
+fn uuid_from<'a>(s: &'a str, i: usize, b: &[u8]) -> Option<(&'a str, usize)> {
+    let groups = [8usize, 4, 4, 4, 12];
+    let mut pos = i;
+    for (k, want) in groups.iter().enumerate() {
+        if k > 0 {
+            if pos >= b.len() || b[pos] != b'-' {
+                return None;
+            }
+            pos += 1;
+        }
+        let mut n = 0usize;
+        while n < *want
+            && pos < b.len()
+            && (b[pos].is_ascii_digit() || (b'a'..=b'f').contains(&b[pos]))
+        {
+            pos += 1;
+            n += 1;
+        }
+        if n != *want {
+            return None;
+        }
+    }
+    if pos < b.len() && is_word_byte(b[pos]) {
+        return None;
+    }
+    Some((&s[i..pos], pos))
+}
+
+fn is_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-' | b'\\')
+}
+
+/// 手工扫描 `file:line`（与 `file_line_re` 等价，不跑正则）。
+pub fn scan_file_lines<F: FnMut(&str)>(s: &str, mut visit: F) {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b':' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+            let mut start = i;
+            while start > 0 && is_path_byte(b[start - 1]) {
+                start -= 1;
+            }
+            let token = &s[start..i];
+            if token.len() > 2 && token.contains('.') && !token.starts_with('.') {
+                let mut end = i + 1;
+                while end < b.len() && b[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end + 1 < b.len() && b[end] == b':' && b[end + 1].is_ascii_digit() {
+                    let mut e2 = end + 1;
+                    while e2 < b.len() && b[e2].is_ascii_digit() {
+                        e2 += 1;
+                    }
+                    end = e2;
+                }
+                visit(&s[start..end]);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// 测试名的借用版（避免为每条用例名分配 String）。
+pub fn test_name_ref(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(i) = t.find("::") {
+        let name = t[i + 2..].split_whitespace().next().unwrap_or("");
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    let mut it = t.split_whitespace();
+    it.next();
+    it.next()
+}
+
+/// 把测试名列表编码成「前缀 + 数字区间」的紧凑形式。
+///
+/// `test_case_00000 … test_case_02999` 逐条列出要 5 万字符，而
+/// `test_case_{00000..02999}` 只要 24 字符，且信息完全保留（可展开）；
+/// 不符合规律的少数名字（例如 `test_login`）仍逐字列出。
+pub fn encode_name_runs(names: &[&str], max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < names.len() {
+        let Some((prefix, digits)) = split_trailing_digits(names[i]) else {
+            if !push_token(&mut out, names[i], max_chars) {
+                return out;
+            }
+            i += 1;
+            continue;
+        };
+        let width = digits.len();
+        let mut j = i + 1;
+        let mut last = digits;
+        while j < names.len() {
+            match split_trailing_digits(names[j]) {
+                Some((p2, d2)) if p2 == prefix && d2.len() == width && is_seq(digits, d2, j - i) => {
+                    last = d2;
+                    j += 1;
+                }
+                _ => break,
+            }
+        }
+        let run = j - i;
+        if run >= 4 {
+            if !push_token(
+                &mut out,
+                &format!("{prefix}{{{digits}..{last}}}"),
+                max_chars,
+            ) {
+                return out;
+            }
+        } else {
+            for n in &names[i..j] {
+                if !push_token(&mut out, n, max_chars) {
+                    return out;
+                }
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+fn push_token(out: &mut String, tok: &str, max_chars: usize) -> bool {
+    if out.len() + tok.len() + 1 > max_chars {
+        out.push_str(" …");
+        return false;
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(tok);
+    true
+}
+
+/// 拆出结尾的十进制数字串；没有数字时返回 `None`。
+fn split_trailing_digits(s: &str) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
+    let mut i = b.len();
+    while i > 0 && b[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == b.len() || i == 0 {
+        return None;
+    }
+    Some((&s[..i], &s[i..]))
+}
+
+/// 判断 `d2` 是否是 `d1` 之后第 `step` 个数（按零填充宽度比较）。
+fn is_seq(d1: &str, d2: &str, step: usize) -> bool {
+    let a: u64 = d1.parse().unwrap_or(u64::MAX);
+    let b: u64 = d2.parse().unwrap_or(u64::MAX);
+    a != u64::MAX && b != u64::MAX && b == a.saturating_add(step as u64)
+}
+
+/// 搜索结果里“最有信息量”的标识符（用作被省略匹配行的事实）。
+///
+/// 取行内最长且含数字/下划线的标识符；没有时退回内容前 40 字符。
+pub fn longest_symbol(line: &str) -> Option<&str> {
+    let mut best: Option<&str> = None;
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && is_word_byte(b[i]) {
+                i += 1;
+            }
+            let w = &line[start..i];
+            if w.len() >= 4 {
+                let sal = w.bytes().any(|c| c.is_ascii_digit() || c == b'_');
+                let better = match best {
+                    None => true,
+                    Some(cur) => {
+                        let cur_sal = cur.bytes().any(|c| c.is_ascii_digit() || c == b'_');
+                        (sal && !cur_sal) || (sal == cur_sal && w.len() > cur.len())
+                    }
+                };
+                if better {
+                    best = Some(w);
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    best
+}
+
 /// 宽松的十进制解析（遇到非数字停止）。
 pub fn atoi_safe(s: &str) -> i64 {
     let mut n: i64 = 0;
@@ -584,9 +854,9 @@ pub fn is_omission_marker(line: &str) -> bool {
 }
 
 /// 统计实际保留的内容行数（排除省略标记）。
+///
+/// 直接按行迭代而不是 `split_lines`：压缩结果里事实索引可能几十万字符，
+/// 为了数行数把每行都复制成 String 是纯浪费（1MB 搜索列表上要 5ms）。
 pub fn count_kept(text: &str) -> usize {
-    split_lines(text)
-        .iter()
-        .filter(|l| !is_omission_marker(l))
-        .count()
+    text.lines().filter(|l| !is_omission_marker(l)).count()
 }

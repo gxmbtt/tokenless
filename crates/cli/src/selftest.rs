@@ -105,6 +105,7 @@ pub fn run(exe: &str) -> Report {
     );
     run_fixtures(&mut rep, &cfg);
     run_edge_cases(&mut rep, &eng);
+    run_visible_fact_case(&mut rep, &eng);
     run_host_shapes(&mut rep, &cfg);
     run_mcp_case(&mut rep, exe);
     run_cli_retrieve_case(&mut rep, exe);
@@ -557,6 +558,89 @@ impl Drop for McpClient {
     }
 }
 
+fn run_visible_fact_case(rep: &mut Report, eng: &Engine) {
+    // 针孔事实：埋在中段、又不是错误行的唯一信息，也必须**直接可见**
+    // （设计文档要求 visible，不是“retrieve 得到”）。
+    let sha = "deadbeefcafe";
+    let sym = "unique_symbol_7788";
+    let mut log = String::from("npm WARN deprecated old-pkg@1.0.0\n");
+    for i in 0..1500 {
+        log.push_str(&format!(
+            "adding package dep-{i:05}@1.0.0 sha={:012x}\n",
+            i as u64 * 7919
+        ));
+    }
+    log.push_str(&format!("adding package probe-k@2.0.0 sha={sha}\n"));
+    log.push_str("2026-12-18 10:00:00 警告 库存不足 商品 sku_42 仓库 wh-3 剩余 0\n");
+    log.push_str(&format!("    at db/schema.sql:214:{} — {}", 7, sym));
+    for i in 0..1500 {
+        log.push_str(&format!(
+            "adding package tail-{i:05}@2.0.0 sha={:012x}\n",
+            i as u64 * 104729
+        ));
+    }
+    let req = Request {
+        v: VERSION,
+        host: "selftest".to_string(),
+        event: "post-tool".to_string(),
+        tool: "Bash".to_string(),
+        session_id: "visible-fact".to_string(),
+        input: Some(serde_json::json!({"command": "npm install"})),
+        result: ResultPayload {
+            text: log,
+            exit_code: Some(0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resp = eng.process(&req, "hook");
+    if resp.action != ACTION_REPLACE {
+        rep.add("visible:fact", false, "构建日志应被压缩，实际 pass");
+    } else {
+        let out = resp.output.clone().unwrap_or_default();
+        let missing: Vec<&str> = [sha, sym, "sku_42", "schema.sql:214", "WARN deprecated"]
+            .into_iter()
+            .filter(|f| !out.contains(f))
+            .collect();
+        rep.add(
+            "visible:fact",
+            missing.is_empty(),
+            if missing.is_empty() {
+                "中段 SHA / 符号 / 中文告警 / file:line 均逐字可见".to_string()
+            } else {
+                format!("这些事实不可见: {missing:?}")
+            },
+        );
+    }
+
+    // 事实装不下时必须放行，而不是“压了但丢了”。
+    let mut huge = String::new();
+    for i in 0..4000 {
+        huge.push_str(&format!(
+            "2026-12-18 ERROR request {i} failed with code E{i:04} at handler/sub_{i}.rs:{i}\n"
+        ));
+    }
+    let req2 = Request {
+        v: VERSION,
+        host: "selftest".to_string(),
+        event: "post-tool".to_string(),
+        tool: "Bash".to_string(),
+        session_id: "budget".to_string(),
+        result: ResultPayload {
+            text: huge,
+            exit_code: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resp2 = eng.process(&req2, "hook");
+    rep.add(
+        "guard:fail-closed",
+        resp2.action == ACTION_PASS,
+        format!("事实索引装不下时选择 pass（实际 {}）", resp2.action),
+    );
+}
+
 fn run_mcp_case(rep: &mut Report, exe: &str) {
     if exe.is_empty() {
         rep.add("mcp", false, "无法定位自身可执行文件");
@@ -904,6 +988,43 @@ fn run_perf_case(rep: &mut Report) {
             "含 stash 落盘/统计 p50={:.2}ms p99={:.2}ms（预算 p99 ≤ 25ms，硬超时 50ms）",
             chain[chain.len() / 2],
             chain_p99
+        ),
+    );
+
+    // 1MB 检索列表：事实索引必须逐条保留符号+行号，索引本身就有几百 KB，
+    // 因此这里单独测，门槛仍是内核 p99 ≤ 15ms。
+    let mut hits = String::with_capacity(size + 1024);
+    let mut i = 0usize;
+    while hits.len() < size {
+        hits.push_str(&format!(
+            "src/mod_{:03}.rs:{}: fn handler_{i}() -> Result<Response>\n",
+            i % 200,
+            i % 90 + 1
+        ));
+        i += 1;
+    }
+    let o2 = Options {
+        level: 2,
+        max_lines: 200,
+        max_items: 32,
+        dedupe: true,
+        ..Default::default()
+    };
+    let _ = compress(CLASS_SEARCH_LIST, &hits, &o2);
+    let mut lat2: Vec<f64> = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let _ = compress(CLASS_SEARCH_LIST, &hits, &o2);
+        lat2.push(t0.elapsed().as_micros() as f64 / 1000.0);
+    }
+    lat2.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    rep.add(
+        "perf:1MB-search",
+        lat2[lat2.len() - 1] <= 15.0,
+        format!(
+            "1MB 检索列表内核 p50={:.2}ms p99={:.2}ms（预算 p99 ≤ 15ms）",
+            lat2[lat2.len() / 2],
+            lat2[lat2.len() - 1]
         ),
     );
 }

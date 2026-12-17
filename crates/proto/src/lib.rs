@@ -42,6 +42,9 @@ pub struct ResultPayload {
     pub is_error: bool,
     #[serde(default)]
     pub truncated: bool,
+    /// 原始输出的真实字节数（宿主/快速解析已在本层截断时用，用于如实报告）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_bytes: Option<usize>,
 }
 
 impl ResultPayload {

@@ -126,10 +126,11 @@ impl Store {
             return Err(StashError::TooLarge);
         }
         let mut masked = false;
-        let mut payload = text.to_string();
+        // 没有命中任何保护模式时直接借用原文：1MB 输出上能省掉一次整段拷贝。
+        let mut payload: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(text);
         if let Some(re) = &self.protect {
-            if re.is_match(&payload) {
-                payload = re.replace_all(&payload, "${1}***").into_owned();
+            if re.is_match(text) {
+                payload = re.replace_all(text, "${1}***");
                 masked = true;
             }
         }

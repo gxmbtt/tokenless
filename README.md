@@ -17,7 +17,7 @@
 # 1) 构建（见第 7 节：Rust 工具链安装）
 scripts/build.sh                # → ./tokenless（x86_64-unknown-linux-musl 静态单文件）
 
-# 2) 自测（29 项端到端检查：分类/压缩/守卫/宿主/MCP/安装器/截断/性能）
+# 2) 自测（32 项端到端检查：分类/压缩/守卫/可见事实/宿主/MCP/安装器/截断/性能）
 ./tokenless selftest --verbose
 
 # 3) 探测本机宿主能力
@@ -85,15 +85,17 @@ tokenless mcp -- npx -y @modelcontextprotocol/server-filesystem /repo
 * **可逆**：原文按内容哈希存入 gzip stash（默认 24h / 4MB / 0600），标记里的 ID 可 `retrieve`
 * **重跑保护**：同一会话内同一条命令在最近 3 次内被压缩过 → 本次放行，避免模型反复执行
 
-压缩后的结果长这样（facts 有独立字符预算 ≤ 900，不再因为“超过 40 token”整体丢弃）：
+压缩后的结果长这样（`facts` 摘要 ≤ 900 字符；`index` 是**完整**事实索引，不截断）：
 
 ```
 ... 压缩后的正文 ...
-[tokenless:1f3a2b7c] test exit=1 42/1713 lines · saved=98.2% · full: tokenless retrieve 1f3a2b7c
+[tokenless:1f3a2b7c] test exit=1 42/1713 lines · saved=93.1% · full: tokenless retrieve 1f3a2b7c
 facts: failed=3 · passed=837 · files=tests/test_auth.py:42, tests/test_billing.py:42 · ids=7f3a2b1,#4812 · errors=AssertionError: see issue #4812
+index: test_case_{00000..02999} | tests/test_auth.py: 42:test_login 57:test_logout | sha=deadbeefcafe
 ```
 
-模型看到 `[tokenless:ID]` 需要细节时，可执行 `tokenless retrieve <ID>`（MCP 模式下是 `tokenless_retrieve` 工具）。
+* 每条被省略的唯一事实都在这三行里**直接可见**，模型不需要 retrieve 就知道错在哪、跑了哪些用例。
+* 只有需要原文细节（完整堆栈、完整记录）时才 `tokenless retrieve <ID>`（MCP 模式下是 `tokenless_retrieve` 工具）。
 
 ---
 
@@ -101,17 +103,21 @@ facts: failed=3 · passed=837 · files=tests/test_auth.py:42, tests/test_billing
 
 | 约束 | 做法 | 实测（本仓库自测环境） |
 |---|---|---|
-| 不掉速 | 单进程、无网络、无模型；手工字节扫描替代逐行正则；compress/guard 内部检查 deadline；1MB 硬闸门；50ms 硬超时真中断 | 真实形态 1MB pytest：内核 **p50 5.9ms / p99 6.1ms**；含 stash 落盘与统计 **p50 12.8ms / p99 15.2ms** |
-| 不掉准确率 | 只做可逆省略；错误行校验；JSON 合法性校验；文件读取直通；净收益门控 | 11 个黄金样本错误行 100% 保留；二次压缩放行（幂等） |
+| 不掉速 | 单进程、无网络、无模型；手工字节扫描替代逐行正则；compress/guard 内部检查 deadline；1MB 硬闸门；50ms 硬超时真中断；>512KB payload 定向解析（不建整棵 JSON） | 真实形态 1MB pytest：内核 **p50 6.4ms / p99 6.8ms**；含 stash 落盘与统计 **p50 14.4ms / p99 16.8ms**；20MB payload 读取+解析 ≈18ms |
+| 不掉准确率 | 只做**事实保留型**省略：被省略区域的唯一事实（错误/告警行、用例名、`file:line`、标识符/SHA、JSON/CSV 关键字段、搜索符号）逐条进入**紧凑事实索引**，守卫在最终可见文本上复核；装不下就整次放行 | 针孔 200 题 **visible 200/200（100%，门槛 ≥99%）**；11 个黄金样本错误行 100% 保留；二次压缩放行（幂等） |
 | 不干扰会话 | hook 永远 `exit 0`；`catch_unwind`；解析失败/未知协议版本一律 pass | `protocol:bad_json`、`protocol:future_version` 均通过 |
-| MCP schema 也省 | `tools/list` 只删展示字段；`required` 不合法或 `$ref` 失去 `$defs` 则退回原 schema | 自测 echo server：`tools/list` 5220B → 1969B（**-62.3%**），仍注入 `tokenless_retrieve` |
+| MCP schema 也省 | `tools/list` 只删展示字段；`required` 不合法或 `$ref` 失去 `$defs` 则退回原 schema；两侧 framing 各自转换 | 自测 echo server：`tools/list` 5220B → 1969B（**-62.3%**），仍注入 `tokenless_retrieve` |
 | 可回滚 | `TOKENLESS_DISABLE=1` 全局关闭；`--shadow` 只记账不改写；`uninstall` 只删自己的条目 | `install --dry-run` 不写文件；卸载后无残留 |
+
+> 准确率优先的代价写在明面上：为了「关键事实直接可见」，L2 会多输出一份紧凑事实索引，
+> 样本总节省从早期的 87.2% 降到 **83.5%**（`selftest --verbose` 可复现）。
+> 针孔判据是 **visible**，不是 `retrieve`——retrieve 只是兜底，不算达标。
 
 度量方法与 A/B 方案见 [docs/eval.md](docs/eval.md)；仓库内脚本：
 
 ```bash
-python3 eval/pinhole.py --bin target/release/tokenless   # 200 题针孔（visible/retrieve）
-python3 eval/ab.py --tasks eval/tasks.example.jsonl --agent-cmd '...'  # 任务级 A/B
+python3 eval/pinhole.py --bin target/release/tokenless   # 200 题针孔，判定 visible ≥ 99%
+python3 eval/ab.py --tasks eval/tasks.example.jsonl --agent-cmd '...' --usage-file /tmp/u.json
 ```
 
 ---

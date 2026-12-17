@@ -129,9 +129,10 @@ pub fn run(eng: Engine, upstream: Vec<String>) -> Result<(), String> {
         let engine = engine.clone();
         let pending = pending.clone();
         let cw = client_writer.clone();
+        let uw = up_writer.clone();
         thread::spawn(move || {
             let mut reader = FrameReader::new(BufReader::new(child_out));
-            pump_upstream(&mut reader, &engine, &pending, &cw);
+            pump_upstream(&mut reader, &engine, &pending, &cw, &uw);
         })
     };
 
@@ -159,6 +160,12 @@ fn pump_client<R: BufRead>(
             Ok(r) => r,
             Err(_) => return,
         };
+        // 两侧 framing 各自独立：客户端用 Content-Length 就以 Content-Length 回它；
+        // 发给上游时先按客户端方言猜（多数客户端/服务端一致），上游第一次回帧后
+        // 会以“上游实际方言”为准修正（见 pump_upstream）。
+        if let Ok(mut w) = client_writer.lock() {
+            w.use_content_length = reader.content_length;
+        }
         if let Ok(mut w) = up_writer.lock() {
             if reader.content_length {
                 w.use_content_length = true;
@@ -221,16 +228,17 @@ fn pump_upstream<R: BufRead>(
     engine: &Engine,
     pending: &Mutex<HashMap<String, String>>,
     client_writer: &Mutex<FrameWriter<io::Stdout>>,
+    up_writer: &Mutex<FrameWriter<std::process::ChildStdin>>,
 ) {
     loop {
         let raw = match reader.read_frame() {
             Ok(r) => r,
             Err(_) => return,
         };
-        if let Ok(mut w) = client_writer.lock() {
-            if reader.content_length {
-                w.use_content_length = true;
-            }
+        // 上游的方言是权威的：上游用 Content-Length，我们发给它也必须用
+        // Content-Length（交叉 framing，不能沿用客户端方言）。
+        if let Ok(mut w) = up_writer.lock() {
+            w.use_content_length = reader.content_length;
         }
         let parsed: Option<Value> = serde_json::from_slice(&raw).ok();
         let Some(Value::Object(obj)) = parsed else {
@@ -798,4 +806,48 @@ pub fn echo_json() -> String {
         }));
     }
     serde_json::to_string_pretty(&Value::Array(items)).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn reads_ndjson_and_content_length() {
+        let mut r = FrameReader::new(Cursor::new(b"{\"id\":1}\n{\"id\":2}\n".to_vec()));
+        assert_eq!(r.read_frame().unwrap(), b"{\"id\":1}".to_vec());
+        assert!(!r.content_length);
+        assert_eq!(r.read_frame().unwrap(), b"{\"id\":2}".to_vec());
+        assert!(r.read_frame().is_err());
+
+        let raw = b"Content-Length: 8\r\n\r\n{\"id\":1}".to_vec();
+        let mut r2 = FrameReader::new(Cursor::new(raw));
+        assert_eq!(r2.read_frame().unwrap(), b"{\"id\":1}".to_vec());
+        assert!(r2.content_length);
+    }
+
+    #[test]
+    fn writes_the_framing_of_its_side() {
+        // 交叉 framing：发往上游用上游方言，回客户端用客户端方言，
+        // 两个方向各自独立转换（不能沿用对端方言）。
+        let mut up = Vec::new();
+        {
+            let mut w = FrameWriter::new(&mut up);
+            w.use_content_length = false; // 上游是 NDJSON
+            w.write_frame(b"{\"id\":1}").unwrap();
+        }
+        assert_eq!(up, b"{\"id\":1}\n".to_vec());
+
+        let mut client = Vec::new();
+        {
+            let mut w = FrameWriter::new(&mut client);
+            w.use_content_length = true; // 客户端是 Content-Length
+            w.write_frame(b"{\"id\":1}").unwrap();
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&client),
+            "Content-Length: 8\r\n\r\n{\"id\":1}"
+        );
+    }
 }

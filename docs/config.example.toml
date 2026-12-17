@@ -42,7 +42,7 @@ enabled = true
 replace_output = false
 
 [host.openclaw]
-replace_output = true
+replace_output = false
 
 [host.codex]
 replace_output = false

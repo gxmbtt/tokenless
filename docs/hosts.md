@@ -96,7 +96,18 @@ dsh --profile default
 插件做的事只有一件：把 `{tool, input, result}` 交给
 `tokenless hook --host dsh --event post-tool --protocol v1`，把返回的 `output`
 写回第一个 text 块；`result.content` 是数组时不再 `JSON.stringify`。
+**兜底**：插件里的 hook 调用失败（dsh 版本变了、可执行文件不在 PATH 上）时，
+插件静默 `accept` 原结果，不会阻断工具链路；此时 MCP 代理仍然生效。
 
+* **`TOKENLESS_BIN`**：插件默认在 `PATH` 里找 `tokenless`；如果你的二进制在别处
+  （例如 `~/bin/tokenless`、`/opt/tokenless/tokenless`），用环境变量指定绝对路径：
+
+  ```bash
+  export TOKENLESS_BIN="$HOME/bin/tokenless"
+  dsh --profile default
+  ```
+  路径不对不会报错中断，只会安静退化成“不压缩（但 MCP 仍在）”；
+  验证方式是跑一次 `pytest` 后看 `tokenless stats summary` 的 `count` 是否增长。
 * Node ≥ 24.9。
 * 验证：`dsh --profile default` 跑一个 `pytest`，然后 `tokenless stats summary`。
 * 限制：developer preview 会有破坏性变更；升级 dsh 后先 `tokenless selftest`。
@@ -178,6 +189,9 @@ tokenless install --host qwencode --upstream "<上游>"    # 只能 MCP
 
 * OpenClaw 的真实配置是 `~/.openclaw/openclaw.json`；hook 走插件 `tool_result_persist`，
   **没有** Claude 风格的 `PostToolUse` command hook，因此只承诺 MCP。
+* OpenClaw 的能力矩阵里 `replace_output` **固定为 false**（与 `hosts.rs` 和
+  `config.example.toml` 一致）：它只能靠 MCP 代理省 token，不要手工改成 true——
+  那边的 `tool_result_persist` 不接受我们这种写回格式。
 * Qwen Code 当前宿主不可替换输出，扩展能力受限，只走 MCP。
 
 ---

@@ -189,6 +189,12 @@ def main():
     ap.add_argument("--per-category", type=int, default=25)
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument(
+        "--threshold",
+        type=float,
+        default=99.0,
+        help="可见召回门槛（设计文档 §7：针孔召回 ≥99%%，且必须是 visible 不是 retrieve）",
+    )
     args = ap.parse_args()
     per = 5 if args.quick else args.per_category
 
@@ -197,6 +203,8 @@ def main():
     for cat in CATEGORIES:
         vis = ret = 0
         fails = []
+        replaced = 0
+        before = after = 0
         for k in range(per):
             text, fact, cmd = probe(cat, k, per)
             action, seen, sid = run_hook(args.bin, text, cmd, home, f"{cat}-{k}-{time.time_ns()}")
@@ -212,6 +220,10 @@ def main():
                 retrieved = fact in got
             vis += 1 if visible else 0
             ret += 1 if retrieved else 0
+            if action == "replace":
+                replaced += 1
+            before += len(text.encode())
+            after += len(seen.encode()) if action == "replace" else len(text.encode())
             if not (visible or retrieved):
                 fails.append(k)
         rows.append({
@@ -220,19 +232,49 @@ def main():
             "retrieve": ret,
             "total": per,
             "miss": fails,
+            "replaced": replaced,
+            "bytes_before": before,
+            "bytes_after": after,
+            "saved_pct": round((1 - after / before) * 100, 1) if before else 0.0,
         })
 
     total_vis = sum(r["visible"] for r in rows)
     total_ret = sum(r["retrieve"] for r in rows)
     total = sum(r["total"] for r in rows)
+    b0 = sum(r["bytes_before"] for r in rows)
+    b1 = sum(r["bytes_after"] for r in rows)
+    saved = round((1 - b1 / b0) * 100, 1) if b0 else 0.0
+    vis_pct = total_vis / total * 100 if total else 0.0
+    ok = vis_pct >= args.threshold
     if args.json:
-        print(json.dumps({"rows": rows, "visible": total_vis, "retrieve": total_ret, "total": total}, indent=2))
-        return 0 if total_ret == total else 1
-    print(f"{'category':16s} {'visible':>8s} {'retrieve':>9s} {'total':>6s}  miss")
+        print(json.dumps({
+            "rows": rows,
+            "visible": total_vis,
+            "retrieve": total_ret,
+            "total": total,
+            "visible_pct": round(vis_pct, 1),
+            "threshold": args.threshold,
+            "bytes_before": b0,
+            "bytes_after": b1,
+            "saved_pct": saved,
+            "ok": ok,
+        }, indent=2, ensure_ascii=False))
+        return 0 if ok else 1
+    print(
+        f"{'category':16s} {'visible':>9s} {'retrieve':>9s} {'replace':>8s} {'saved':>7s}  miss"
+    )
     for r in rows:
-        print(f"{r['category']:16s} {r['visible']:3d}/{r['total']:<4d} {r['retrieve']:3d}/{r['total']:<5d} {r['total']:6d}  {r['miss']}")
-    print(f"{'TOTAL':16s} {total_vis:3d}/{total:<4d} {total_ret:3d}/{total:<5d} {total:6d}")
-    return 0 if total_ret == total else 1
+        print(
+            f"{r['category']:16s} {r['visible']:3d}/{r['total']:<5d} {r['retrieve']:3d}/{r['total']:<5d} "
+            f"{r['replaced']:3d}/{r['total']:<4d} {r['saved_pct']:6.1f}%  {r['miss']}"
+        )
+    print(f"{'TOTAL':16s} {total_vis:3d}/{total:<5d} {total_ret:3d}/{total:<5d} "
+          f"{'':>8s} {saved:6.1f}%")
+    print(
+        f"可见召回 {vis_pct:.1f}%（门槛 {args.threshold:.0f}%）→ "
+        f"{'PASS' if ok else 'FAIL'}；样本 {b0} -> {b1} 字节"
+    )
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

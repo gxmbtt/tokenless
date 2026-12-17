@@ -42,6 +42,8 @@
 | `result.text` | 是* | 纯文本输出。与 `stdout`/`stderr` 同时为空才算空 |
 | `result.stdout` / `stderr` | 否 | 二者非空时按 `stdout + "\n" + stderr` 合并 |
 | `result.exit_code` | 否 | 退出码，只用于标记与统计，不参与压缩决策 |
+| `result.truncated` | 否 | 上层已截断过（如 20MB 快速解析路径）；为真时内核不再二次截断 |
+| `result.input_bytes` | 否 | 原始输出的真实字节数，用于如实统计与 banner（不按截断后长度虚报节省） |
 
 \* `text`/`stdout`/`stderr` 至少有一个非空，否则直接 `pass`。
 
@@ -89,6 +91,9 @@
 * `action` 只有两种：`replace`（有 `output`）与 `pass`（无 `output`）。
 * `meta` 只用于调试/统计，宿主可以完全忽略。
 * `saved_pct` 按估算 token 计算，已扣除标记本身的成本。
+* `meta.shadow`：灰度/影子模式下恒为 `true`，此时 `action` 一定是 `pass`
+  （只统计、不改写；`stats` 里也照实记录这次本该省的 token，便于评估收益）。
+* `meta.notes`：压缩过程中的补充说明（截断、索引溢出等），最多 2 条。
 
 ### 2.1 宿主持有写回格式（`--protocol host`）
 
@@ -112,20 +117,27 @@
 ```
 [tokenless:1f3a2b7c] test exit=1 42/1713 lines · saved=98.3% · full: tokenless retrieve 1f3a2b7c
 facts: failed=3 · passed=837 · files=a.py:42 · ids=7f3a2b1 · errors=AssertionError: …
+index: test_case_{00000..02999} | 214:schema.sql:7 | sha=deadbeefcafe | src/a.rs: 12:handler_12 …
 ```
 
-* `facts` 有独立字符预算 **≤ 900 字符**（约 200~250 token），不会因为“标记超过 40 token”而整体丢弃。
-* `facts` 覆盖：分类计数、被省略区域的文件位置（≤ 8）、标识符（≤ 24）、错误行（≤ 3）、采样说明
-  （`last_test=` / `tests=` / `omitted=` / 截断说明）。
+* `facts` 摘要行有独立字符预算 **≤ 900 字符**：分类计数、文件位置（≤ 8）、标识符（≤ 24）、
+  错误行（≤ 5）、采样说明（`last_test=` / 截断说明）。
+* `index`（**事实索引**）逐条列出被省略区域的唯一事实，是「准确率优先」的核心：
+  错误/告警行、用例名（规律名用 `test_case_{00000..02999}` 无损区间编码）、`file:line`、
+  标识符/SHA、JSON/CSV 关键字段、搜索符号（`file: 行号:符号`）。
+  索引**不做截断**：压缩阶段就按预算（≈输入大小，上限 1MB）累计，超预算整次 `pass`；
+  守卫再按最终渲染结果逐条复核（`index_not_visible` 即失败）。
 * 没有 stash（`stash.enabled=false` 或写入失败，例如 >4MB）时，标记形态为
   `[tokenless] <class> exit=N k/t lines · saved=X% (stash disabled)`，且压缩级别被限制为 L1。
 * **JSON 类别**不追加标记行：恢复信息注入正文，保证整段输出仍是合法 JSON。
   数组会在末尾 patch `{"_tokenless_omitted":N,"_tokenless_retrieve":"…","_tokenless_facts":"…"}`；
-  对象在最后一个 `}` 前插入 `_tokenless: {retrieve, facts}`。
+  对象在最后一个 `}` 前插入 `_tokenless: {retrieve, facts}`。`_tokenless_facts` 里含上面两行。
 * **>1MB 截断**：输出首行是
   `[tokenless] input truncated: <total>B total, analyzed first/last of 1048576B; middle recoverable: tokenless retrieve`
   或 `middle NOT recoverable (stash disabled or too large)`；JSON 类别改为 `_tokenless_truncated: true`。
   统计里的 `tokens_before` 只按**实际分析的头尾部分**估算（不按完整原文虚报节省），并带 `truncated=true`。
+  20MB 级别的 payload 由 `hook` 的定向解析先截断（保留头尾各 ~480KB 并插入可见提示），
+  真实字节数通过 `result.input_bytes` 传给内核，banner 与统计仍按真实大小报告。
 
 ---
 
@@ -140,14 +152,29 @@ facts: failed=3 · passed=837 · files=a.py:42 · ids=7f3a2b1 · errors=Assertio
 6  同会话同命令在最近 rerun_window 内被替换过      → pass
 7  超过 max_input_bytes(1MB) → 头尾各半 + 截断提示
 8  level = min(class_level, level_max)，无 stash 时 ≤1
-9  compress → 超过 deadline(50ms) → pass
-10 guard（错误行/标识符/JSON/空输出）→ 不通过则 pass（记录原因）
-11 内容与原文相同 或 压缩后 token ≥ 原文          → pass
-12 标记成本计入后的净收益 < 24 tokens 或 < 15%    → pass
-13 stash.put（内容寻址）；写入失败则退化为无 stash 标记
-14 shadow → 只记录，返回 pass
-15 返回 replace，并记录统计与命令指纹
+9  compress（内部逐阶段查 deadline）→ 超过 50ms → pass
+10 事实索引溢出（装不下被省略区域的唯一事实）     → pass（reason=fact_budget）
+11 guard：在**最终可见文本**上校验错误行/标识符/索引 → 不通过则 pass（记录原因）
+12 内容与原文相同 或 压缩后 token ≥ 原文          → pass
+13 标记成本计入后的净收益 < 24 tokens 或 < 15%    → pass
+14 stash.put（内容寻址）；写入失败则退化为无 stash 标记；落盘后再查 deadline → pass
+15 shadow → 只记录，返回 pass
+16 返回 replace，并记录统计与命令指纹
 ```
+
+### 4.1 守卫不变量（准确率兜底）
+
+守卫校验的是**模型真正会看到的内容**（正文 + 会渲染进标记的 `facts`/`index`），不是内核内部数据：
+
+| 不变量 | 判定 |
+|---|---|
+| 错误/告警行 | 原文里每条重要行都必须在可见文本里逐字出现；**带省略标记也不例外**，缺失则补进索引，补不进（>20 条或超预算）→ `pass` |
+| 标识符 | 原文 SHA/UUID/`#工单号` 必须可见；缺失则补进索引，超过 200 个或超预算 → `pass` |
+| 事实索引 | 索引每条事实必须能在 `render_facts` 的结果里原样找到（`index_not_visible` 即失败） |
+| JSON | 原文合法且压缩后不合法 → `invalid_json` 失败；JSON 类别不做行级错误扫描（改由记录字段索引保证） |
+| 空输出 | 直接失败 |
+
+所有失败都返回 `pass`（fail-open）：模型看到原文，绝不出现半成品。
 
 ---
 
@@ -159,7 +186,9 @@ tokenless mcp -- <上游命令...>
 
 ### 5.1 传输
 
-* 双向同时支持 **换行分隔** 与 **Content-Length** 两种 framing（读到哪种就按哪种回写）。
+* 双向同时支持 **换行分隔** 与 **Content-Length** 两种 framing，且**两侧各自独立转换**：
+  回客户端用客户端发来的方言（Content-Length ↔ 换行），发上游用上游实际使用的方言
+  （从上游第一帧探测，之后以它为准）。客户端与上游方言不同也能正常互通。
 * 通知（无 `id`）直接透传；未知方法透传。
 * 任何解析失败/异常 → 原样转发，不阻断。
 
