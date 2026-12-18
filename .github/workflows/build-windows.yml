@@ -1,0 +1,16 @@
+name: build-windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/tokenless-core]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p tokenless-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tokenless-windows
+          path: target/release/tokenless.exe
