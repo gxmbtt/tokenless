@@ -38,6 +38,9 @@ tokenless run -- "pytest -q"          # 压缩该命令的输出后打印
 tokenless mcp -- npx -y @modelcontextprotocol/server-filesystem /repo
 ```
 
+Windows（原生 dsh）：二进制放置、`install --host dsh` 的实际行为、`TOKENLESS_BIN`、
+`%USERPROFILE%\.dsh\mcp.json` 兜底与验证步骤见 [docs/windows.md](docs/windows.md)。
+
 ---
 
 ## 2. 三条接入路径
