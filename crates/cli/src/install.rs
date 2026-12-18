@@ -132,7 +132,8 @@ pub fn uninstall(opt: &Options) -> Result<InstallResult, String> {
 
 fn profile_name(opt: &Options) -> String {
     if opt.profile.is_empty() {
-        "default".to_string()
+        // DeepSeek Harness 桌面端使用保留 profile `desktop`；Web 版用 `--profile web`。
+        "desktop".to_string()
     } else {
         opt.profile.clone()
     }
@@ -703,8 +704,9 @@ fn install_dsh(h: &Host, opt: &Options, binary: &str) -> Result<InstallResult, S
     let profile = profile_name(opt);
     res.notes = vec![
         "dsh 通过 Cordis 插件接入（waterfall tools/post-execute，等价 PostToolUse）：".to_string(),
-        format!("  dsh plugin --profile {profile} add link:{}", dir.display()),
-        format!("  dsh --profile {profile}   # 之后用 tokenless stats summary 验证节省"),
+        format!("  桌面端：插件 → 添加插件，填本地目录 {}", dir.display()),
+        format!("  命令行等价：dsh plugin --profile {profile} add link:{}", dir.display()),
+        format!("  重启桌面端（或 dsh --profile {profile}），再用 tokenless stats summary 验证"),
         format!("卸载：dsh plugin --profile {profile} remove @tokenless/dsh"),
     ];
     // 插件失效时的兜底：MCP 代理。dsh 本身支持 MCP server。
@@ -719,6 +721,10 @@ fn install_dsh(h: &Host, opt: &Options, binary: &str) -> Result<InstallResult, S
         &mut res,
         install_mcp_json(h, &mcp_path(h, opt), opt, binary)?,
     );
+    res.notes.push(format!(
+        "MCP 兜底已写入 {}；桌面端若未读取该文件，请在 设置/MCP（写入 profiles/desktop/cordis.patch.yml）添加同样的 server",
+        path_string(&mcp_path(h, opt))
+    ));
     Ok(res)
 }
 

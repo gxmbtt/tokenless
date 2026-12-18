@@ -11,10 +11,13 @@
 //   2) 返回带 `kind` 的决策对象，而不是裸的 result；
 //   3) 保持 `content` 为 ContentBlock[]，只改写 text 块，不要把数组 JSON.stringify。
 //
-// 安装：
-//   tokenless install --host dsh --upstream "<MCP 命令>"   # 插件 + MCP 兜底
-//   dsh plugin --profile default add link:<dir>
-//   dsh --profile default                                  # 重启会话后生效
+// 安装（桌面端）：
+//   tokenless install --host dsh --upstream "<MCP 命令>"
+//   插件 → 添加插件 → 填本地目录 %LOCALAPPDATA%\tokenless\adapters\dsh（或）
+//   dsh plugin --profile desktop add link:<dir>
+//   重启桌面端后生效
+//
+// 安装（Web/CLI）：把 --profile 换成 web。
 //
 // 失败一律放行：任何异常/非 replace 都按原内容 accept，绝不改变工具结果。
 
