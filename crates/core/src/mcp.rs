@@ -124,13 +124,44 @@ impl Framing {
     }
 }
 
+/// 构造上游命令。Windows 上 `npx` 之类实际是 `npx.cmd`，`CreateProcess`
+/// 不会执行批处理，需要 `cmd /C` 包一层；能找到 `.exe` 时保持原样。
+fn upstream_command(parts: &[String]) -> Command {
+    #[cfg(windows)]
+    {
+        let program = &parts[0];
+        let lower = program.to_ascii_lowercase();
+        let has_ext = [".exe", ".cmd", ".bat", ".com"]
+            .iter()
+            .any(|e| lower.ends_with(e));
+        if !has_ext && !in_path(program, ".exe") && in_path(program, ".cmd") {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(program).args(&parts[1..]);
+            return c;
+        }
+    }
+    let mut c = Command::new(&parts[0]);
+    c.args(&parts[1..]);
+    c
+}
+
+/// Windows 专用：在 PATH 里找 `program + ext` 是否真实存在。
+#[cfg(windows)]
+fn in_path(program: &str, ext: &str) -> bool {
+    let Ok(path) = std::env::var("PATH") else {
+        return false;
+    };
+    path.split(';').any(|dir| {
+        !dir.is_empty() && std::path::Path::new(dir).join(format!("{program}{ext}")).is_file()
+    })
+}
+
 /// 启动上游 MCP server 并代理双向 JSON-RPC。
 pub fn run(eng: Engine, upstream: Vec<String>, framing: Framing) -> Result<(), String> {
     if upstream.is_empty() {
         return Err("mcp: 缺少上游命令，用法 tokenless mcp -- <upstream...>".to_string());
     }
-    let mut child = Command::new(&upstream[0])
-        .args(&upstream[1..])
+    let mut child = upstream_command(&upstream)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

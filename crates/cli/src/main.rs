@@ -245,9 +245,7 @@ fn cmd_run(args: &[String]) -> i32 {
     let quiet = p.has("quiet");
 
     let mut command = if cmd_args.len() == 1 {
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(&cmd_args[0]);
-        c
+        shell_command(&cmd_args[0])
     } else {
         let mut c = Command::new(&cmd_args[0]);
         c.args(&cmd_args[1..]);
@@ -330,6 +328,22 @@ fn cmd_run(args: &[String]) -> i32 {
     }
     let _ = std::io::stdout().flush();
     exit
+}
+
+/// 单条命令串交给系统 shell：Windows 是 `cmd /C`，其它平台是 `sh -c`。
+fn shell_command(cmdline: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(cmdline);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(cmdline);
+        c
+    }
 }
 
 // ---- mcp ----

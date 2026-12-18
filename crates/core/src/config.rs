@@ -102,7 +102,7 @@ impl Default for Config {
                 },
             );
         }
-        Self {
+        let mut cfg = Self {
             general: General {
                 enabled: true,
                 shadow: false,
@@ -147,7 +147,15 @@ impl Default for Config {
             hosts,
             warnings: Vec::new(),
             path: String::new(),
+        };
+        // 慢速环境（CI、Wine/模拟器、低配机器）可以放宽硬超时；默认仍是 50ms。
+        // 只会放宽、不会收紧到 5ms 以下，避免误配成“永远 pass”。
+        if let Ok(v) = env::var("TOKENLESS_TIMEOUT_MS") {
+            if let Ok(ms) = v.trim().parse::<u64>() {
+                cfg.fail_open.timeout_ms = ms.max(5);
+            }
         }
+        cfg
     }
 }
 
