@@ -3,7 +3,7 @@
 //! 不依赖 cargo test，二进制拷到任何机器上都能执行：`tokenless selftest`。
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -106,6 +106,7 @@ pub fn run(exe: &str) -> Report {
     run_fixtures(&mut rep, &cfg);
     run_edge_cases(&mut rep, &eng);
     run_visible_fact_case(&mut rep, &eng);
+    run_fast_parse_case(&mut rep, &cfg);
     run_host_shapes(&mut rep, &cfg);
     run_mcp_case(&mut rep, exe);
     run_cli_retrieve_case(&mut rep, exe);
@@ -558,6 +559,86 @@ impl Drop for McpClient {
     }
 }
 
+/// Content-Length 方言的客户端：验证“CL 客户端 + NDJSON 上游”不再挂死。
+struct McpClClient {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: mpsc::Receiver<String>,
+}
+
+impl McpClClient {
+    fn spawn(exe: &str) -> Result<Self, String> {
+        let mut child = Command::new(exe)
+            .args([
+                "mcp",
+                "--upstream-framing",
+                "ndjson",
+                "--",
+                exe,
+                "__mcp_echo",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动失败: {e}"))?;
+        let stdin = child.stdin.take().ok_or("无法获取 stdin")?;
+        let stdout = child.stdout.take().ok_or("无法获取 stdout")?;
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stdout);
+            loop {
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    match r.read_line(&mut line) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    let t = line.trim();
+                    if t.is_empty() {
+                        break;
+                    }
+                    if t.to_ascii_lowercase().starts_with("content-length:") {
+                        len = t[15..].trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut buf = vec![0u8; len];
+                if r.read_exact(&mut buf).is_err() {
+                    return;
+                }
+                if tx.send(String::from_utf8_lossy(&buf).to_string()).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Self { child, stdin, rx })
+    }
+
+    fn send(&mut self, v: serde_json::Value) -> Result<(), String> {
+        let body = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
+        write!(self.stdin, "Content-Length: {}\r\n\r\n", body.len())
+            .map_err(|e| e.to_string())?;
+        self.stdin.write_all(&body).map_err(|e| e.to_string())?;
+        self.stdin.flush().map_err(|e| e.to_string())
+    }
+
+    fn recv(&self) -> Result<serde_json::Value, String> {
+        let body = self
+            .rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "等待响应超时（CL 客户端可能挂死）".to_string())?;
+        serde_json::from_str(&body).map_err(|e| format!("响应不是 JSON: {e}"))
+    }
+}
+
+impl Drop for McpClClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn run_visible_fact_case(rep: &mut Report, eng: &Engine) {
     // 针孔事实：埋在中段、又不是错误行的唯一信息，也必须**直接可见**
     // （设计文档要求 visible，不是“retrieve 得到”）。
@@ -638,6 +719,155 @@ fn run_visible_fact_case(rep: &mut Report, eng: &Engine) {
         "guard:fail-closed",
         resp2.action == ACTION_PASS,
         format!("事实索引装不下时选择 pass（实际 {}）", resp2.action),
+    );
+}
+
+/// >512KB 走快速解析时的“原文完整性”语义：
+/// 能放下就必须逐字可恢复；放不下就必须明示 NOT recoverable，且字节数如实。
+fn run_fast_parse_case(rep: &mut Report, cfg: &Config) {
+    let payload = |session: &str, text: &str| -> Vec<u8> {
+        serde_json::json!({
+            "v": 1,
+            "host": "pinhole",
+            "event": "post-tool",
+            "tool": "Grep",
+            "input": {"command": "rg -n handler"},
+            "session_id": session,
+            "result": {"text": text},
+        })
+        .to_string()
+        .into_bytes()
+    };
+    let run = |session: &str, text: &str| -> tokenless_proto::Response {
+        let body = payload(session, text);
+        let res = hook::run(
+            &Engine::new(cfg.clone()),
+            "pinhole",
+            "post-tool",
+            "v1",
+            &body,
+        );
+        serde_json::from_slice(&res.stdout).unwrap_or_default()
+    };
+
+    // 1) 1MB：快速解析必须保留完整原文，stash 才能逐字还原。
+    let mut text1m = String::with_capacity((1 << 20) + 256);
+    let mut i = 0usize;
+    while text1m.len() < (1 << 20) {
+        text1m.push_str(&format!(
+            "src/mod_{:03}.rs:{}: fn handler_{i}() -> Result<Response>\n",
+            i % 200,
+            i % 90 + 1
+        ));
+        i += 1;
+    }
+    let resp = run("fast-1mb", &text1m);
+    let meta = resp.meta.clone().unwrap_or_default();
+    let stashed = Engine::new(cfg.clone())
+        .stash
+        .as_ref()
+        .and_then(|s| s.get(&meta.stash).ok())
+        .map(|(t, _)| t)
+        .unwrap_or_default();
+    rep.add(
+        "fast-parse:1MB-retrieve",
+        resp.action == ACTION_REPLACE && !meta.stash.is_empty() && stashed == text1m,
+        format!(
+            "1MB 原文必须逐字可恢复（stash={}B / original={}B）",
+            stashed.len(),
+            text1m.len()
+        ),
+    );
+    let out1m = resp.output.clone().unwrap_or_default();
+    rep.add(
+        "fast-parse:1MB-bytes",
+        meta.bytes_total == text1m.len() && !out1m.contains("NOT recoverable"),
+        format!(
+            "1MB bytes_total 应为真实字节 {}（实际 {}）",
+            text1m.len(),
+            meta.bytes_total
+        ),
+    );
+
+    // 2) 5MB：超过快速解析上限 → 中段真丢，必须写 NOT recoverable 且不落 stash。
+    let mut text5m = String::with_capacity((5 << 20) + 256);
+    let mut i = 0usize;
+    while text5m.len() < 5 << 20 {
+        text5m.push_str(&format!(
+            "src/mod_{:03}.rs:{}: fn handler_{i}() -> Result<Response>\n",
+            i % 200,
+            i % 90 + 1
+        ));
+        i += 1;
+    }
+    let resp5 = run("fast-5mb", &text5m);
+    let meta5 = resp5.meta.clone().unwrap_or_default();
+    let out5 = resp5.output.clone().unwrap_or_default();
+    let drift = (meta5.bytes_total as i64 - text5m.len() as i64).abs();
+    rep.add(
+        "fast-parse:5MB-not-recoverable",
+        resp5.action == ACTION_REPLACE
+            && out5.contains("NOT recoverable")
+            && meta5.stash.is_empty()
+            && drift < 1024,
+        format!(
+            "5MB 应标注 NOT recoverable 且 bytes_total≈真实字节（stash='{}' bytes={} drift={}）",
+            meta5.stash, meta5.bytes_total, drift
+        ),
+    );
+
+    // 3) 20MB：读取/解析不能超 50ms 预算，结论与 5MB 一致。
+    let mut text20m = String::with_capacity((20 << 20) + 256);
+    while text20m.len() < 20 << 20 {
+        text20m.push_str("src/mod_000.rs:1: fn handler() -> Result<Response>\n");
+    }
+    // 只测“读取 + 解析”：关掉内核压缩，别把 1MB 压缩/守卫算进解析预算。
+    let mut parse_cfg = cfg.clone();
+    parse_cfg.general.enabled = false;
+    let body20 = payload("fast-20mb", &text20m);
+    let t0 = Instant::now();
+    let parsed = hook::run(
+        &Engine::new(parse_cfg),
+        "pinhole",
+        "post-tool",
+        "v1",
+        &body20,
+    );
+    let parse_ms = t0.elapsed().as_micros() as f64 / 1000.0;
+    rep.add(
+        "fast-parse:20MB-budget",
+        parse_ms <= 50.0 && !parsed.stdout.is_empty(),
+        format!("20MB 读取+解析 {parse_ms:.1}ms（预算 ≤50ms）"),
+    );
+    let resp20 = run("fast-20mb", &text20m);
+    let meta20 = resp20.meta.clone().unwrap_or_default();
+    let out20 = resp20.output.clone().unwrap_or_default();
+    let drift20 = (meta20.bytes_total as i64 - text20m.len() as i64).abs();
+    rep.add(
+        "fast-parse:20MB",
+        out20.contains("NOT recoverable") && meta20.stash.is_empty() && drift20 < 1024,
+        format!(
+            "20MB 应标注 NOT recoverable 且字节数如实（bytes={} drift={}）",
+            meta20.bytes_total, drift20
+        ),
+    );
+
+    // 4) 未知协议版本：即使 >512KB 走快速解析，也必须 pass，不能写死 v:1 继续压。
+    let mut body_v2: serde_json::Value = serde_json::from_slice(&payload("v2", &text1m))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    body_v2["v"] = serde_json::json!(2);
+    let v2 = hook::run(
+        &Engine::new(cfg.clone()),
+        "pinhole",
+        "post-tool",
+        "v1",
+        serde_json::to_vec(&body_v2).unwrap_or_default().as_slice(),
+    );
+    let v2_resp = serde_json::from_slice::<tokenless_proto::Response>(&v2.stdout).unwrap_or_default();
+    rep.add(
+        "fast-parse:unknown-version",
+        v2_resp.action == ACTION_PASS && v2_resp.output.is_none(),
+        format!("未知协议版本必须 pass（实际 {}）", v2_resp.action),
     );
 }
 
@@ -787,6 +1017,37 @@ fn run_mcp_case(rep: &mut Report, exe: &str) {
                 "isError=true 的结果必须原样透传",
             );
         }
+    }
+
+    // 交叉 framing：Content-Length 客户端 + NDJSON 上游（曾经会挂死）。
+    match McpClClient::spawn(exe) {
+        Ok(mut cl) => {
+            let flow = (|| -> Result<String, String> {
+                cl.send(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                               "clientInfo": {"name": "selftest-cl", "version": "0"}}
+                }))?;
+                cl.recv()?;
+                cl.send(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))?;
+                cl.recv()?;
+                cl.send(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "big_log", "arguments": {"mode": "full"}}
+                }))?;
+                let v = cl.recv()?;
+                Ok(first_text(&v).unwrap_or_default())
+            })();
+            match flow {
+                Ok(text) => rep.add(
+                    "mcp:cl-client-ndjson-upstream",
+                    text.contains("[tokenless:"),
+                    format!("CL 客户端 + NDJSON 上游正常往返（{} 字符）", text.len()),
+                ),
+                Err(e) => rep.add("mcp:cl-client-ndjson-upstream", false, e),
+            }
+        }
+        Err(e) => rep.add("mcp:cl-client-ndjson-upstream", false, e),
     }
 }
 

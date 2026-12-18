@@ -24,12 +24,15 @@ fn is_cjk(ch: char) -> bool {
 }
 
 /// 返回文本的 token 估算值（非空时 ≥1）。
+///
+/// 用 1/8 token 为单位的整数累加（避免 1MB 热路径上的浮点开销）：
+/// 空白 1/8、单词 1/4、标点 1/2、CJK 1、其它多字节 1/2。
 pub fn estimate(s: &str) -> usize {
     if s.is_empty() {
         return 0;
     }
     let bytes = s.as_bytes();
-    let mut f = 0.0f64;
+    let mut units: usize = 0;
     let mut i = 0usize;
     while i < bytes.len() {
         let c = bytes[i];
@@ -39,14 +42,14 @@ pub fn estimate(s: &str) -> usize {
                 while j < bytes.len() && is_space_byte(bytes[j]) {
                     j += 1;
                 }
-                f += (j - i) as f64 / 8.0;
+                units += j - i;
                 i = j;
             } else if is_word_byte(c) {
                 let mut j = i;
                 while j < bytes.len() && is_word_byte(bytes[j]) {
                     j += 1;
                 }
-                f += (j - i) as f64 / 4.0;
+                units += (j - i) * 2;
                 i = j;
             } else {
                 let mut j = i;
@@ -54,21 +57,16 @@ pub fn estimate(s: &str) -> usize {
                 {
                     j += 1;
                 }
-                f += (j - i) as f64 / 2.0;
+                units += (j - i) * 4;
                 i = j;
             }
             continue;
         }
         let ch = s[i..].chars().next().unwrap_or('\u{0}');
-        if is_cjk(ch) {
-            f += 1.0;
-        } else {
-            f += 0.5;
-        }
+        units += if is_cjk(ch) { 8 } else { 4 };
         i += ch.len_utf8();
     }
-    let t = f.ceil() as usize;
-    t.max(1)
+    ((units + 7) / 8).max(1)
 }
 
 /// 计算节省百分比，保留一位小数。

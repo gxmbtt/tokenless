@@ -82,7 +82,7 @@ fn usage() {
 常用:
   tokenless doctor --host all --probe
   tokenless hook --host claude-code --event post-tool < payload.json
-  tokenless mcp -- npx -y @modelcontextprotocol/server-filesystem /repo
+  tokenless mcp [--upstream-framing auto|ndjson|content-length] -- npx -y @modelcontextprotocol/server-filesystem /repo
 
 配置: ~/.config/tokenless/config.toml（可用 --config 覆盖）
 数据: ~/.local/share/tokenless（可用 --home 覆盖，含 stash/stats）
@@ -342,7 +342,14 @@ fn cmd_mcp(args: &[String]) -> i32 {
         return 2;
     }
     let (eng, _) = load_engine(&p.str_or("config", ""), &p.str_or("home", ""));
-    match mcp::run(eng, upstream) {
+    let framing = match mcp::Framing::parse(&p.str_or("upstream-framing", "auto")) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    match mcp::run(eng, upstream, framing) {
         Ok(_) => 0,
         Err(e) => {
             eprintln!("tokenless mcp: {e}");

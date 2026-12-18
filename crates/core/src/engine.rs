@@ -90,7 +90,8 @@ impl Engine {
         if !self.cfg.general.enabled || config::disabled_by_env() || req.event != "post-tool" {
             return Outcome::pass();
         }
-        let text = req.result.combined();
+        let combined = req.result.combined_view();
+        let text: &str = combined.as_ref();
         if text.trim().is_empty() {
             return Outcome::pass();
         }
@@ -137,29 +138,35 @@ impl Engine {
             return out;
         }
 
-        let before = quick_estimate(&text);
-        if before < self.cfg.policy.pass_through_under_tokens {
-            let mut out = Outcome::pass();
-            out.cmd_hash = cmd_hash;
-            out.record = Some(self.record_base(
-                req,
-                mode,
-                &cls.class,
-                cls.level,
-                before,
-                before,
-                "pass",
-                "under_threshold",
-                text.len(),
-                0,
-            ));
-            return out;
+        // 便宜的 token 下界：1MB 输入上先扫一遍只为判断“够不够阈值”不划算。
+        // 字节数/4 一定不超过真实 token 数（ASCII 最多 4 字节/token，CJK 更少），
+        // 下界都过不了阈值时才算精确值。
+        if text.len() / 4 < self.cfg.policy.pass_through_under_tokens {
+            let tokens = quick_estimate(&text);
+            if tokens < self.cfg.policy.pass_through_under_tokens {
+                let mut out = Outcome::pass();
+                out.cmd_hash = cmd_hash;
+                out.record = Some(self.record_base(
+                    req,
+                    mode,
+                    &cls.class,
+                    cls.level,
+                    tokens,
+                    tokens,
+                    "pass",
+                    "under_threshold",
+                    text.len(),
+                    0,
+                ));
+                return out;
+            }
         }
 
         // 同命令重跑检测：上次压过、窗口内又跑同一命令 → 本次放行，避免模型反复执行。
         if !cmd_hash.is_empty() && !req.session_id.is_empty() {
             if let Some(st) = &self.stats {
                 if st.seen_recently(&req.session_id, &cmd_hash, self.cfg.compress.rerun_window) {
+                    let before = quick_estimate(&text);
                     let mut out = Outcome::pass();
                     out.cmd_hash = cmd_hash;
                     out.record = Some(self.record_base(
@@ -183,16 +190,20 @@ impl Engine {
         // 宿主/快速解析已经截断过时，真实大小从 result.input_bytes 取，别按
         // “截断后的长度”记账，否则节省率会虚高。
         let total_bytes = req.result.input_bytes.unwrap_or(text.len()).max(text.len());
+        // 上游已经丢掉中段：此时 `text` 不是完整原文，不能拿半截内容做 stash，
+        // 否则 retrieve 会悄悄返回一份缺行的“原文”。
+        let payload_cut = req.result.payload_truncated || req.result.truncated;
         // 只有超限时才复制一份截断版本；常路径直接借用原文，省掉 1MB 拷贝。
         let mut truncated_owned: Option<String> = None;
-        let mut truncated = req.result.truncated;
+        let mut truncated = payload_cut;
         if text.len() > self.cfg.fail_open.max_input_bytes {
             truncated_owned = Some(head_tail(&text, self.cfg.fail_open.max_input_bytes));
             truncated = true;
         }
         let input_text: &str = truncated_owned.as_deref().unwrap_or(&text);
         // 统计口径跟“实际处理的部分”一致：截断时不要拿完整原文算节省。
-        let before = if truncated { estimate(input_text) } else { before };
+        // 只算一次：上面的阈值判断走的是字节下界，这里才需要精确 token。
+        let before = estimate(input_text);
 
         let mut level = cls.level.min(self.cfg.policy.level_max);
         // 没有 stash 就没有可逆性，只允许 L1（信息保持）。
@@ -287,14 +298,18 @@ impl Engine {
             if !truncated {
                 return None;
             }
+            // 只说真话：分析范围写实际参与压缩的字节数，不是配置上限；
+            // 中段是否可恢复取决于“原文是否完整 + stash 是否真的写成功”。
+            let middle = if payload_cut {
+                "NOT recoverable (input was cut before tokenless saw it)"
+            } else if id.is_empty() {
+                "NOT recoverable (stash disabled or too large)"
+            } else {
+                "recoverable: tokenless retrieve"
+            };
             Some(format!(
-                "[tokenless] input truncated: {total_bytes}B total, analyzed first/last of {}B; middle {}",
-                self.cfg.fail_open.max_input_bytes,
-                if id.is_empty() {
-                    "NOT recoverable (stash disabled or too large)"
-                } else {
-                    "recoverable: tokenless retrieve"
-                }
+                "[tokenless] input truncated: {total_bytes}B total, analyzed {}B (head+tail); middle {middle}",
+                input_text.len(),
             ))
         };
         let build = |id: &str| -> String {
@@ -323,18 +338,24 @@ impl Engine {
             return mk_pass("net_win");
         }
 
-        let stash_id = match &self.stash {
-            Some(store) => match store.put(
-                &text,
-                &cls.class,
-                &req.tool,
-                &req.host,
-                &req.session_id,
-            ) {
-                Ok(entry) => entry.id,
-                Err(_) => String::new(),
-            },
-            None => String::new(),
+        // 原文已被上游截断时，`text` 只是头尾拼接：写进 stash 会让 retrieve
+        // 返回一份缺行的“原文”。宁可明确标注不可恢复，也不存半截内容。
+        let stash_id = if payload_cut {
+            String::new()
+        } else {
+            match &self.stash {
+                Some(store) => match store.put(
+                    &text,
+                    &cls.class,
+                    &req.tool,
+                    &req.host,
+                    &req.session_id,
+                ) {
+                    Ok(entry) => entry.id,
+                    Err(_) => String::new(),
+                },
+                None => String::new(),
+            }
         };
         // 落盘（stash）本身可能吃掉预算：超时同样要放行，不能让宿主等满硬超时。
         if expired(deadline) {
@@ -360,7 +381,9 @@ impl Engine {
             saved_pct: pct,
             stash: stash_id.clone(),
             latency_ms: elapsed_ms(start),
-            guard: "pass".to_string(),
+            // 守卫的真实结论，不再硬编码：改成其他通过语义（如 repaired）时
+            // 这里会自动跟着变，统计与排查不会说谎。
+            guard: g.reason.clone(),
             removed_lines: res.removed_lines,
             kept_lines: kept,
             total_lines: res.total_lines,

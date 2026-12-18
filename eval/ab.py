@@ -37,7 +37,12 @@ import time
 
 
 def run_cmd(cmd_tpl, task, disable, usage_file):
-    cmd = cmd_tpl.replace("{prompt}", task["prompt"]).replace("{id}", task["id"])
+    # 先按 shell 规则切分模板，再逐个参数替换占位符：先替换再 split 会把
+    # 带空格的提示拆成多个参数（独立测试报告 P3）。
+    argv = [
+        a.replace("{prompt}", task["prompt"]).replace("{id}", task["id"])
+        for a in shlex.split(cmd_tpl)
+    ]
     env = dict(os.environ)
     env["TOKENLESS_DISABLE"] = "1" if disable else "0"
     if usage_file:
@@ -48,7 +53,7 @@ def run_cmd(cmd_tpl, task, disable, usage_file):
             pass
     t0 = time.perf_counter()
     p = subprocess.run(
-        shlex.split(cmd),
+        argv,
         cwd=task.get("cwd") or None,
         env=env,
         stdout=subprocess.DEVNULL,

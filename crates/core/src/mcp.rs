@@ -99,8 +99,33 @@ impl<W: Write> FrameWriter<W> {
 
 // ---- 代理 ----
 
+/// 上游 framing 方言。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    /// 先按客户端方言猜，收到上游首帧后再以实际上游方言为准。
+    Auto,
+    /// 强制 NDJSON（每行一条消息）。
+    Ndjson,
+    /// 强制 `Content-Length` 头 + 原始 body。
+    ContentLength,
+}
+
+impl Framing {
+    /// 解析 `--upstream-framing` 的取值。
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_lowercase().as_str() {
+            "" | "auto" => Ok(Framing::Auto),
+            "ndjson" | "lines" | "newline" => Ok(Framing::Ndjson),
+            "content-length" | "content_length" | "cl" => Ok(Framing::ContentLength),
+            other => Err(format!(
+                "mcp: 未知 upstream framing {other:?}（可选 auto|ndjson|content-length）"
+            )),
+        }
+    }
+}
+
 /// 启动上游 MCP server 并代理双向 JSON-RPC。
-pub fn run(eng: Engine, upstream: Vec<String>) -> Result<(), String> {
+pub fn run(eng: Engine, upstream: Vec<String>, framing: Framing) -> Result<(), String> {
     if upstream.is_empty() {
         return Err("mcp: 缺少上游命令，用法 tokenless mcp -- <upstream...>".to_string());
     }
@@ -123,7 +148,13 @@ pub fn run(eng: Engine, upstream: Vec<String>) -> Result<(), String> {
     let engine = Arc::new(eng);
     let pending: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let client_writer = Arc::new(Mutex::new(FrameWriter::new(io::stdout())));
-    let up_writer = Arc::new(Mutex::new(FrameWriter::new(child_in)));
+    let up_writer = Arc::new(Mutex::new({
+        let mut w = FrameWriter::new(child_in);
+        // 显式配置时，绝不拿客户端方言去猜上游：CL 客户端 + NDJSON 上游
+        // 会发出上游永远读不完的一帧（旧实现会直接挂死）。
+        w.use_content_length = framing == Framing::ContentLength;
+        w
+    }));
 
     let up_thread = {
         let engine = engine.clone();
@@ -132,12 +163,18 @@ pub fn run(eng: Engine, upstream: Vec<String>) -> Result<(), String> {
         let uw = up_writer.clone();
         thread::spawn(move || {
             let mut reader = FrameReader::new(BufReader::new(child_out));
-            pump_upstream(&mut reader, &engine, &pending, &cw, &uw);
+            pump_upstream(&mut reader, &engine, &pending, &cw, &uw, framing);
         })
     };
 
     let mut reader = FrameReader::new(BufReader::new(io::stdin()));
-    pump_client(&mut reader, &engine, &pending, &up_writer, &client_writer);
+    pump_client(
+        &mut reader,
+        &engine,
+        &pending,
+        &up_writer,
+        &client_writer,
+    );
 
     // 关闭上游 stdin，让上游自行退出。
     drop(up_writer);
@@ -160,16 +197,11 @@ fn pump_client<R: BufRead>(
             Ok(r) => r,
             Err(_) => return,
         };
-        // 两侧 framing 各自独立：客户端用 Content-Length 就以 Content-Length 回它；
-        // 发给上游时先按客户端方言猜（多数客户端/服务端一致），上游第一次回帧后
-        // 会以“上游实际方言”为准修正（见 pump_upstream）。
+        // 两侧 framing 各自独立：客户端用 Content-Length 就以 Content-Length 回它。
+        // 发往上游的方向默认按 MCP stdio 规范用 NDJSON；上游首帧若是 Content-Length，
+        // 由 pump_upstream 修正为上游方言。显式配置时从头到尾不猜。
         if let Ok(mut w) = client_writer.lock() {
             w.use_content_length = reader.content_length;
-        }
-        if let Ok(mut w) = up_writer.lock() {
-            if reader.content_length {
-                w.use_content_length = true;
-            }
         }
         let parsed: Option<Value> = serde_json::from_slice(&raw).ok();
         let Some(Value::Object(obj)) = parsed else {
@@ -229,16 +261,19 @@ fn pump_upstream<R: BufRead>(
     pending: &Mutex<HashMap<String, String>>,
     client_writer: &Mutex<FrameWriter<io::Stdout>>,
     up_writer: &Mutex<FrameWriter<std::process::ChildStdin>>,
+    framing: Framing,
 ) {
     loop {
         let raw = match reader.read_frame() {
             Ok(r) => r,
             Err(_) => return,
         };
-        // 上游的方言是权威的：上游用 Content-Length，我们发给它也必须用
-        // Content-Length（交叉 framing，不能沿用客户端方言）。
-        if let Ok(mut w) = up_writer.lock() {
-            w.use_content_length = reader.content_length;
+        // 上游的方言是权威的：auto 模式下以实际上游方言修正发往上游的帧；
+        // 显式配置时不覆盖用户的选择（交叉 framing 仍可工作）。
+        if framing == Framing::Auto {
+            if let Ok(mut w) = up_writer.lock() {
+                w.use_content_length = reader.content_length;
+            }
         }
         let parsed: Option<Value> = serde_json::from_slice(&raw).ok();
         let Some(Value::Object(obj)) = parsed else {

@@ -2,5 +2,11 @@
 /tokenless
 *.tokenless.bak
 .tokenless-tmp-*
+# Python 评测脚本的字节码缓存：绝不入库（曾误入包内）。
+__pycache__/
+*.pyc
+# 本地配置与密钥永远不提交。
+config.local.toml
+.env
 # 全局 ignore 里有 *.log，会漏掉这个黄金样本；显式取反保证能提交。
 !fixtures/log/app.log

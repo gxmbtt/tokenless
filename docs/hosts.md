@@ -18,6 +18,11 @@
 | Qwen Code | MCP 代理 | `tokenless install --host qwencode --upstream "<上游>"` |
 | 其它 | 显式包装 | `tokenless run -- <cmd>` / `tokenless mcp -- <upstream>` |
 
+> MCP 代理的两侧 framing 各自独立：客户端用 `Content-Length` 就按 `Content-Length` 回它；
+> 发往上游默认按 MCP stdio 规范用 NDJSON，并在收到上游首帧后按其实际方言修正。
+> 上游是只能 `Content-Length` 的旧服务端时，显式加 `--upstream-framing content-length`
+> （`auto|ndjson|content-length`），避免“CL 客户端 + NDJSON 上游”互相等死的挂起。
+
 ---
 
 ## 1. Claude Code

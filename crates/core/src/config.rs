@@ -89,25 +89,16 @@ pub struct Config {
 impl Default for Config {
     /// 默认档 = 信息保持 + 可逆省略（L1/L2）。
     fn default() -> Self {
+        // 宿主能力只有一份来源：hosts.rs 的注册表。默认配置直接沿用，
+        // 避免 `replace_output` 之类的字段在两张表里各说各话。
         let mut hosts = BTreeMap::new();
-        for (name, replace) in [
-            ("claude-code", true),
-            ("qoder", true),
-            ("dsh", true),
-            ("opencode", true),
-            ("codex", false),
-            ("zcode", false),
-            ("workbuddy", false),
-            ("openclaw", true),
-            ("qwencode", false),
-            ("generic", true),
-        ] {
+        for h in crate::hosts::HOSTS {
             hosts.insert(
-                name.to_string(),
+                h.name.to_string(),
                 HostCaps {
-                    replace_output: replace,
-                    rewrite_input: false,
-                    mcp: true,
+                    replace_output: h.replace_output,
+                    rewrite_input: h.rewrite_input,
+                    mcp: h.mcp,
                 },
             );
         }
@@ -433,6 +424,20 @@ mod tests {
         assert_eq!(cfg.policy.level_max, 2);
         assert!(cfg.hosts["claude-code"].replace_output);
         assert!(!cfg.hosts["codex"].replace_output);
+        // OpenClaw 只有 MCP 通道，不能替换输出（与 hosts.rs 的声明一致）。
+        assert!(!cfg.hosts["openclaw"].replace_output);
+    }
+
+    #[test]
+    fn host_defaults_match_registry() {
+        let cfg = Config::default();
+        for name in crate::hosts::names() {
+            let h = crate::hosts::get(&name).expect("registry 里的宿主都要能取到");
+            let e = crate::hosts::effective(&cfg, h.clone());
+            assert_eq!(e.replace_output, h.replace_output, "host={name} replace_output");
+            assert_eq!(e.rewrite_input, h.rewrite_input, "host={name} rewrite_input");
+            assert_eq!(e.mcp, h.mcp, "host={name} mcp");
+        }
     }
 
     #[test]

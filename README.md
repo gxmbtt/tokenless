@@ -17,7 +17,7 @@
 # 1) 构建（见第 7 节：Rust 工具链安装）
 scripts/build.sh                # → ./tokenless（x86_64-unknown-linux-musl 静态单文件）
 
-# 2) 自测（32 项端到端检查：分类/压缩/守卫/可见事实/宿主/MCP/安装器/截断/性能）
+# 2) 自测（39 项端到端检查：分类/压缩/守卫/可见事实/宿主/MCP/安装器/截断/性能）
 ./tokenless selftest --verbose
 
 # 3) 探测本机宿主能力
@@ -103,10 +103,10 @@ index: test_case_{00000..02999} | tests/test_auth.py: 42:test_login 57:test_logo
 
 | 约束 | 做法 | 实测（本仓库自测环境） |
 |---|---|---|
-| 不掉速 | 单进程、无网络、无模型；手工字节扫描替代逐行正则；compress/guard 内部检查 deadline；1MB 硬闸门；50ms 硬超时真中断；>512KB payload 定向解析（不建整棵 JSON） | 真实形态 1MB pytest：内核 **p50 6.4ms / p99 6.8ms**；含 stash 落盘与统计 **p50 14.4ms / p99 16.8ms**；20MB payload 读取+解析 ≈18ms |
+| 不掉速 | 单进程、无网络、无模型；手工字节扫描替代逐行正则；compress/guard 内部检查 deadline；1MB 硬闸门；50ms 硬超时真中断；>512KB payload 定向解析（不建整棵 JSON）；事实索引前缀/区间编码；阈值判断先走字节下界 | 真实形态 1MB pytest：内核 **p50 6.6ms / p99 9.6ms**；含 stash 落盘与统计 **p50 14.6ms / p99 16.7ms**；1MB 检索列表内核 **p50 17.2ms / p99 20.7ms**（60 次全 replace，无 deadline pass）；20MB payload 读取+解析 ≈9ms |
 | 不掉准确率 | 只做**事实保留型**省略：被省略区域的唯一事实（错误/告警行、用例名、`file:line`、标识符/SHA、JSON/CSV 关键字段、搜索符号）逐条进入**紧凑事实索引**，守卫在最终可见文本上复核；装不下就整次放行 | 针孔 200 题 **visible 200/200（100%，门槛 ≥99%）**；11 个黄金样本错误行 100% 保留；二次压缩放行（幂等） |
 | 不干扰会话 | hook 永远 `exit 0`；`catch_unwind`；解析失败/未知协议版本一律 pass | `protocol:bad_json`、`protocol:future_version` 均通过 |
-| MCP schema 也省 | `tools/list` 只删展示字段；`required` 不合法或 `$ref` 失去 `$defs` 则退回原 schema；两侧 framing 各自转换 | 自测 echo server：`tools/list` 5220B → 1969B（**-62.3%**），仍注入 `tokenless_retrieve` |
+| MCP schema 也省 | `tools/list` 只删展示字段；`required` 不合法或 `$ref` 失去 `$defs` 则退回原 schema；两侧 framing 各自转换，上游方言可用 `--upstream-framing` 显式指定 | 自测 echo server：`tools/list` 5220B → 1969B（**-62.3%**），仍注入 `tokenless_retrieve`；CL 客户端 + NDJSON 上游往返正常 |
 | 可回滚 | `TOKENLESS_DISABLE=1` 全局关闭；`--shadow` 只记账不改写；`uninstall` 只删自己的条目 | `install --dry-run` 不写文件；卸载后无残留 |
 
 > 准确率优先的代价写在明面上：为了「关键事实直接可见」，L2 会多输出一份紧凑事实索引，

@@ -995,16 +995,12 @@ fn compress_search(lines: &[String], o: &Options) -> CompressResult {
         facts.add_file(&g.file);
     }
     // 被省略的匹配行：按文件分组进索引（`src/x.rs: 14:foo 15:bar …`）。
-    // 同一文件的匹配共用一次文件路径；按文件而不是按行序分组，保证每个文件
-    // 只产生 ceil(n/8) 条索引，而不是每条匹配一条。分块复用同一个缓冲区，
-    // 1MB 搜索列表（约 2 万条匹配）不做两万次小分配。
-    let mut buf = String::with_capacity(160);
-    let mut entries;
+    // 同一文件的匹配共用一次文件路径；按文件而不是按行序分组。
+    // 符号按「前缀 + 数字区间」紧凑编码（`handler_{0..7}@1,2,3`），
+    // 1MB 检索列表的事实索引因此能小一个数量级。
+    let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(8);
+    let mut approx = 0usize;
     for g in &groups {
-        buf.clear();
-        buf.push_str(&g.file);
-        buf.push_str(": ");
-        entries = 0;
         for idx in &g.indexes {
             if ledger.overflow || o.expired() {
                 break;
@@ -1013,34 +1009,23 @@ fn compress_search(lines: &[String], o: &Options) -> CompressResult {
             if !keep[*idx] {
                 if let Some((line_no, tail)) = search_line_tail(line) {
                     let sym = longest_symbol(tail).unwrap_or_else(|| tail.trim()).trim();
-                    if entries > 0 {
-                        buf.push(' ');
+                    let cost = line_no.len() + sym.len().min(41) + 2;
+                    if !pairs.is_empty() && (pairs.len() >= 8 || approx + cost > 150) {
+                        emit_search_chunk(&mut ledger, &g.file, &pairs);
+                        pairs.clear();
+                        approx = 0;
                     }
-                    buf.push_str(line_no);
-                    buf.push(':');
-                    if sym.len() <= 40 {
-                        buf.push_str(sym);
-                    } else {
-                        for ch in sym.chars().take(40) {
-                            buf.push(ch);
-                        }
-                        buf.push('…');
-                    }
-                    entries += 1;
+                    pairs.push((line_no, sym));
+                    approx += cost;
                 }
                 // 重要匹配行在选行阶段已经被强制保留（`keep`），这里只剩标识符。
                 scan_ids(line, |id| ledger.push(id));
             }
-            if entries >= 8 {
-                ledger.push(&buf);
-                buf.clear();
-                buf.push_str(&g.file);
-                buf.push_str(": ");
-                entries = 0;
-            }
         }
-        if entries > 0 {
-            ledger.push(&buf);
+        if !pairs.is_empty() {
+            emit_search_chunk(&mut ledger, &g.file, &pairs);
+            pairs.clear();
+            approx = 0;
         }
     }
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
@@ -1070,6 +1055,138 @@ fn compress_search(lines: &[String], o: &Options) -> CompressResult {
     facts.count("matches_kept", matches_kept as i64);
     facts.count("matches_omitted", matches_dropped as i64);
     with_index(join_lines(&out), facts, ledger, 2)
+}
+
+/// 把一组检索匹配编码成一条紧凑索引：`file: 12:foo 13,14:prefix{04..05}@15,16`。
+///
+/// 连续符号若共享前缀且结尾十进制数逐 1 递增，就压成 `前缀{起..止}`，
+/// 行号用 `@` 后按顺序列出；不同规律的符号逐字保留，不丢信息。
+fn emit_search_chunk(ledger: &mut Ledger, file: &str, pairs: &[(&str, &str)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let mut buf = String::with_capacity(180);
+    buf.push_str(file);
+    buf.push_str(": ");
+    let mut first = true;
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let sym = pairs[i].1;
+        if sym.len() <= 40 {
+            if let Some((prefix, digits)) = split_trailing_digits(sym) {
+                if !prefix.is_empty() {
+                    let width = digits.len();
+                    let mut j = i + 1;
+                    let mut last = digits;
+                    while j < pairs.len() {
+                        let s2 = pairs[j].1;
+                        if s2.len() > 40 {
+                            break;
+                        }
+                        match split_trailing_digits(s2) {
+                            Some((p2, d2))
+                                if p2 == prefix && d2.len() == width && is_seq(digits, d2, j - i) =>
+                            {
+                                last = d2;
+                                j += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if j - i >= 3 {
+                        if !first {
+                            buf.push(';');
+                        }
+                        first = false;
+                        buf.push_str(prefix);
+                        buf.push('{');
+                        buf.push_str(digits);
+                        buf.push_str("..");
+                        buf.push_str(last);
+                        buf.push_str("}@");
+                        for (k, (ln, _)) in pairs[i..j].iter().enumerate() {
+                            if k > 0 {
+                                buf.push(',');
+                            }
+                            buf.push_str(ln);
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        // 公共前缀编码：同一文件里的符号大多同前缀（`handler_` / `test_`），
+        // 前缀只写一次，其余部分按序排列，信息完全保留。
+        if sym.len() <= 40 && sym.len() >= 4 {
+            let mut p = sym;
+            let mut j = i + 1;
+            while j < pairs.len() {
+                let s2 = pairs[j].1;
+                if s2.len() > 40 {
+                    break;
+                }
+                let c = common_prefix_len(p, s2);
+                if c < 3 || s2.len() <= c {
+                    break;
+                }
+                p = &p[..c];
+                j += 1;
+            }
+            if j - i >= 3 && p.len() < sym.len() {
+                if !first {
+                    buf.push(';');
+                }
+                first = false;
+                buf.push_str(p);
+                buf.push('{');
+                for (k, (_, s)) in pairs[i..j].iter().enumerate() {
+                    if k > 0 {
+                        buf.push(' ');
+                    }
+                    buf.push_str(&s[p.len()..]);
+                }
+                buf.push_str("}@");
+                for (k, (ln, _)) in pairs[i..j].iter().enumerate() {
+                    if k > 0 {
+                        buf.push(',');
+                    }
+                    buf.push_str(ln);
+                }
+                i = j;
+                continue;
+            }
+        }
+        if !first {
+            buf.push(';');
+        }
+        first = false;
+        buf.push_str(pairs[i].0);
+        buf.push(':');
+        if sym.len() <= 40 {
+            buf.push_str(sym);
+        } else {
+            for ch in sym.chars().take(40) {
+                buf.push(ch);
+            }
+            buf.push('…');
+        }
+        i += 1;
+    }
+    ledger.push(&buf);
+}
+
+/// 两个字符串的公共前缀字节数（落在 UTF-8 边界上）。
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let mut n = 0usize;
+    while n < ab.len() && n < bb.len() && ab[n] == bb[n] {
+        n += 1;
+    }
+    while n > 0 && !a.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
 }
 
 /// 取出 `行号` 与其后的内容（已知这一行是 `file:line: content` 形态时更省）。
@@ -1180,6 +1297,10 @@ fn compress_diff(lines: &[String], o: &Options) -> CompressResult {
     if o.level < 2 {
         return l1_result(lines, o);
     }
+    // 限制（有意为之）：diff 只省略**大段未改动上下文**（超过 8 行才裁到首尾各 3 行）。
+    // `git diff` 默认 -U3，每个 hunk 的上下文本来就少，因此典型 diff 的节省率
+    // 往往是 0%，走 pass 原样输出——这比删掉 +/- 语义行或改动内容安全。
+    // 只有 `-U10` 以上、或大段连续未改动区域才会真正压缩。
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut context: Vec<String> = Vec::with_capacity(32);
     let mut context_src: Vec<usize> = Vec::with_capacity(32);
@@ -1239,4 +1360,50 @@ fn flush_context_src(
     out.extend(context[context.len() - 3..].iter().cloned());
     context.clear();
     src.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// diff 只省略大段未改动上下文：`-U3` 的小 hunk 原样保留是**设计限制**。
+    #[test]
+    fn diff_omits_only_large_context_runs() {
+        let mut lines: Vec<String> = Vec::new();
+        for f in 0..3 {
+            lines.push(format!("diff --git a/src/f{f}.rs b/src/f{f}.rs"));
+            lines.push(format!("--- a/src/f{f}.rs"));
+            lines.push(format!("+++ b/src/f{f}.rs"));
+            lines.push("@@ -1,40 +1,41 @@".to_string());
+            for i in 0..24 {
+                if f == 0 && i == 10 {
+                    // 被省略上下文里的 SHA 必须进事实索引（可见，不依赖 retrieve）。
+                    lines.push(" let ctx = deadbeef12;".to_string());
+                } else {
+                    lines.push(format!(" let ctx_{f}_{i} = compute({i});"));
+                }
+            }
+            lines.push(format!("+let added_{f} = 1;"));
+            lines.push(format!("-let removed_{f} = legacy();"));
+        }
+        let text = lines.join("\n");
+        let out = compress(CLASS_GIT_DIFF, &text, &Options::default());
+        assert!(out.text.contains("context lines omitted"), "{}", out.text);
+        assert!(out.text.contains("+let added_0"));
+        assert!(out.text.contains("-let removed_0"));
+        assert!(out.text.len() < text.len());
+        assert!(
+            out.facts.index.iter().any(|i| i.contains("deadbeef12")),
+            "index={:?}",
+            out.facts.index
+        );
+    }
+
+    #[test]
+    fn small_diff_hunks_stay_intact() {
+        let text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,4 @@\n a\n b\n+new_line_7788\n c\n";
+        let out = compress(CLASS_GIT_DIFF, text, &Options::default());
+        assert_eq!(out.text.trim(), text.trim());
+        assert!(out.facts.index.is_empty());
+    }
 }

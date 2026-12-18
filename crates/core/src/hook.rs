@@ -189,6 +189,13 @@ const FAST_PARSE_BYTES: usize = 512 * 1024;
 fn parse_request_fast(host_name: &str, event: &str, stdin: &[u8]) -> Result<Request, String> {
     let s = std::str::from_utf8(stdin).map_err(|_| "payload 不是 UTF-8".to_string())?;
     let head = &s[..char_boundary_at(s, 16 * 1024)];
+    // 未知协议版本必须始终放行：快速解析不允许把 `v` 写死成 1 后继续压缩。
+    // 版本字段可能在几 MB 的输出之后，所以这里按顶层键顺序扫描（跳过字符串值）。
+    if let Some(v) = top_level_version(s) {
+        if v != 1 {
+            return Err(VERSION_MISMATCH.to_string());
+        }
+    }
     let mut req = Request {
         v: VERSION,
         host: host_name.to_string(),
@@ -214,19 +221,12 @@ fn parse_request_fast(host_name: &str, event: &str, stdin: &[u8]) -> Result<Requ
 
     // 工具输出：先找字符串形态的 stdout/stderr（对象形态也能命中），
     // 再找直接把整段输出放在字符串里的键。
-    let mut text = String::new();
-    let mut raw_bytes = 0usize;
-    let mut cut = false;
+    let mut raws: Vec<&str> = Vec::with_capacity(2);
     if let Some(raw) = find_string_slice(s, "stdout") {
-        raw_bytes += raw.len();
-        cut |= take_output(&mut text, raw);
+        raws.push(raw);
         if let Some(raw) = find_string_slice(s, "stderr") {
             if !raw.is_empty() {
-                raw_bytes += raw.len();
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                cut |= take_output(&mut text, raw);
+                raws.push(raw);
             }
         }
     } else {
@@ -241,23 +241,191 @@ fn parse_request_fast(host_name: &str, event: &str, stdin: &[u8]) -> Result<Requ
             "text",
         ] {
             if let Some(raw) = find_string_slice(s, key) {
-                raw_bytes = raw.len();
-                cut = take_output(&mut text, raw);
+                raws.push(raw);
                 break;
             }
+        }
+    }
+    if raws.is_empty() || raws.iter().all(|r| r.is_empty()) {
+        return Err("超大 payload 未找到可压缩的工具输出".to_string());
+    }
+    // 真实字节数按反转义后的内容算：否则 `bytes_total` 会把转义开销也算进去。
+    let real_bytes: usize = raws.iter().map(|r| unescaped_len(r)).sum();
+
+    let mut text = String::with_capacity(real_bytes.min(FAST_FULL_BYTES));
+    let mut cut = false;
+    if real_bytes <= FAST_FULL_BYTES {
+        // 能完整放下：保留完整原文，stash/retrieve 才会逐字一致。
+        for raw in &raws {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            push_unescaped(&mut text, raw);
+        }
+    } else {
+        // 超过快速解析上限：只留头尾，并明确标记“中段已丢”，不允许声称可恢复。
+        for raw in &raws {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            cut |= take_output(&mut text, raw);
         }
     }
     if text.is_empty() {
         return Err("超大 payload 未找到可压缩的工具输出".to_string());
     }
+    // 真实字节：完整保留时就是最终文本长度（含 stdout/stderr 之间的换行）；
+    // 被裁剪时用反转义后的总长度，别把 JSON 转义开销算进去。
+    let bytes_total = if cut { real_bytes } else { text.len() };
     req.result = ResultPayload {
         text,
         exit_code: exit,
         truncated: cut,
-        input_bytes: Some(raw_bytes),
+        input_bytes: Some(bytes_total),
+        payload_truncated: cut,
         ..Default::default()
     };
     Ok(req)
+}
+
+/// 快速解析的上限：超过后无法保留完整原文（默认 stash 上限也是 4MB）。
+const FAST_FULL_BYTES: usize = 4 << 20;
+
+/// 顶层 `"v"` 字段（协议版本）。只认深度 1，避免把正文里的同名键当版本。
+///
+/// 版本字段可能排在巨大的输出字符串之后，所以这里做一次顶层结构扫描：
+/// 键用 `string_end` 取，值按类型跳过（字符串同样只找结束引号）。
+fn top_level_version(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= b.len() || b[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    loop {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+            i += 1;
+        }
+        if i >= b.len() || b[i] == b'}' {
+            return None;
+        }
+        if b[i] != b'"' {
+            return None;
+        }
+        let key_end = string_end(&s[i..])? + i;
+        let key = &s[i + 1..key_end];
+        i = key_end + 1;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b':' {
+            return None;
+        }
+        i += 1;
+        if key == "v" {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'-') {
+                i += 1;
+            }
+            // 版本存在但不是数字：按“未知版本”处理，宁可 pass。
+            return match s[start..i].parse::<u32>() {
+                Ok(v) => Some(v),
+                Err(_) => Some(u32::MAX),
+            };
+        }
+        i = skip_json_value(s, i)?;
+    }
+}
+
+/// 跳过一个 JSON 值，返回其后的偏移。字符串与嵌套容器都要能跳过。
+fn skip_json_value(s: &str, mut i: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= b.len() {
+        return None;
+    }
+    match b[i] {
+        b'"' => Some(i + string_end(&s[i..])? + 1),
+        b'{' | b'[' => {
+            let mut depth = 0i32;
+            while i < b.len() {
+                match b[i] {
+                    b'"' => {
+                        i += string_end(&s[i..])? + 1;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let start = i;
+            while i < b.len() && b[i] != b',' && b[i] != b'}' && b[i] != b']' {
+                i += 1;
+            }
+            if i == start {
+                None
+            } else {
+                Some(i)
+            }
+        }
+    }
+}
+
+/// 反转义后的字节数：只做长度计算，不分配整段字符串。
+fn unescaped_len(raw: &str) -> usize {
+    let b = raw.as_bytes();
+    let mut out = b.len();
+    let mut i = 0usize;
+    while i < b.len() {
+        let Some(k) = memchr::memchr(b'\\', &b[i..]) else {
+            break;
+        };
+        let bs = i + k;
+        if bs + 1 >= b.len() {
+            out -= 1;
+            break;
+        }
+        if b[bs + 1] == b'u' {
+            let code = u32::from_str_radix(raw.get(bs + 2..bs + 6).unwrap_or(""), 16)
+                .unwrap_or(0xfffd);
+            let mut consumed = 6usize;
+            let mut ch = char::from_u32(code).unwrap_or('\u{fffd}');
+            if (0xd800..0xdc00).contains(&code) && raw.get(bs + 6..bs + 8) == Some("\\u") {
+                let low = u32::from_str_radix(raw.get(bs + 8..bs + 12).unwrap_or(""), 16)
+                    .unwrap_or(0xfffd);
+                if (0xdc00..0xe000).contains(&low) {
+                    let full = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                    ch = char::from_u32(full).unwrap_or('\u{fffd}');
+                    consumed = 12;
+                }
+            }
+            out -= consumed - ch.len_utf8();
+            i = bs + consumed;
+        } else {
+            // `\X`（2 字节）解码为 1 字节。
+            out -= 1;
+            i = bs + 2;
+        }
+    }
+    out
 }
 
 /// 头尾各保留多少（引擎的硬闸门是 1MB，这里留一半给事实索引）。

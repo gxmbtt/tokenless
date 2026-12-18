@@ -26,10 +26,10 @@
 
 ---
 
-## 2. 一键自测（32 项）
+## 2. 一键自测（39 项）
 
 ```bash
-scripts/test.sh            # cargo test（28 项单测）+ 构建 + selftest
+scripts/test.sh            # cargo test（34 项单测）+ 构建 + selftest
 ./tokenless selftest --verbose
 ```
 
@@ -49,8 +49,9 @@ scripts/test.sh            # cargo test（28 项单测）+ 构建 + selftest
 | 中文 | 中文错误行（`[错误] 模块未找到`）必须可见 |
 | 灰度 | shadow 模式 pass 且不改写；早退 pass 仍写 stats |
 | 截断 | >1MB 输出首行有 `input truncated` banner；快速解析路径同样保留 |
+| 原文完整性 | >512KB 走快速解析：1MB 原文逐字可恢复；5MB/20MB 明确 `NOT recoverable` 且 `bytes_total` 为真实字节；20MB 读取+解析 ≤ 50ms |
 | 宿主 | Claude Code 输出形状正确；Codex 零输出；dsh 返回 v1 `replace` |
-| MCP | `tools/list` 注入 `tokenless_retrieve`；`$ref` 与 `$defs` 同时保留；`big_log` 可 `retrieve` 还原；`big_json` 整段合法 JSON；`isError=true` 原样透传 |
+| MCP | `tools/list` 注入 `tokenless_retrieve`；`$ref` 与 `$defs` 同时保留；`big_log` 可 `retrieve` 还原；`big_json` 整段合法 JSON；`isError=true` 原样透传；CL 客户端 + NDJSON 上游可正常往返 |
 | 安装器 | `--dry-run` 不写文件；写入后可卸载；卸载无残留 |
 | 检索 | CLI `retrieve` 与原文逐字节一致（不额外补换行） |
 | 性能 | 1MB pytest 内核/整链 p99；1MB 检索列表内核 p99 |
@@ -58,41 +59,44 @@ scripts/test.sh            # cargo test（28 项单测）+ 构建 + selftest
 ### 2.1 本机实测（共享 CI 环境，2026-12）
 
 ```
-selftest: 32 passed, 0 failed
+selftest: 39 passed, 0 failed
 
 分类: 11/11 正确
 节省（单样本，selftest 实测）:
   test/pytest_fail.txt     test         38271 → 737   tokens  98.1%
   build/npm_build.txt      build         2420 → 151           93.8%
-  search-list/rg_hits.txt  search-list   2403 → 956           60.2%
+  search-list/rg_hits.txt  search-list   2403 → 988           58.9%
   json/api_response.json   json         14049 → 5037          64.1%
   csv/rows.csv             csv           4070 → 680           83.3%
   log/app.log              log          10532 → 141           98.7%
   git-diff/large.diff      git-diff     18490 → 7179          61.2%
   html / git-status / git-log / unknown  按设计为 L1 或放行（不去改语义）
-  TOTAL                                  90235 → 14881         83.5%
+  TOTAL                                  90235 → 14913         83.5%
 
 针孔 200 题（eval/pinhole.py）:
   visible 200/200 = 100%（门槛 ≥99%），retrieve 200/200 仅作对照
-  分类节省：test_error 98.7% · test_name 99.0% · build_warn 68.6% · build_sha 68.7%
-            search_symbol 47.2% · json_record 51.1% · csv_row 33.8% · diff_added 0%（无可省略行）
-  样本合计 46.8MB → 16.7MB（-64.4%）
+  分类节省：test_error 98.7% · test_name 99.0% · build_warn 68.7% · build_sha 68.7%
+            search_symbol 72.7% · json_record 51.1% · csv_row 33.8% · diff_added 0%
+  样本合计 46.8MB → 15.5MB（-66.9%）
 
 性能（selftest，本机）:
-  1MB pytest 内核: p50 6.4ms  p99 6.8ms
-  1MB pytest 整链（+stash 落盘+统计）: p50 14.4ms  p99 16.8ms
-  1MB 检索列表内核: p50 3.5ms  p99 4.1ms
+  1MB pytest 内核: p50 6.6ms  p99 9.6ms
+  1MB pytest 整链（+stash 落盘+统计）: p50 14.6ms  p99 16.7ms
+  1MB 检索列表内核: p50 3.8ms  p99 4.4ms
 
 性能（端到端 hook 进程，含进程启动 + stdin 读取 + JSON 解析）:
-  155KB 中文日志 p50 20.9ms p99 23.1ms（预算 p99 ≤ 25ms；内核约 6ms）
-  1MB 检索列表 p50 40.4ms p99 45.4ms（内核 ~10ms；其余是 1MB JSON 解析与 300KB 输出写管道）
-  1MB pytest p50 33.2ms p99 35.6ms
-  200/256/300/512/1024KB pytest: 21.1/25.4/23.7/43.1/35.6ms（线性，无 256KB 悬崖）
-  20MB payload: 34~36ms（其中读取+定向解析 ≈18ms，预算 ≤50ms）
+  155KB 中文日志 p50 14.9ms p99 24.1ms（预算 p99 ≤ 25ms）
+  1MB 检索列表 p50 34.8ms p99 43.5ms，其中内核 p50 17.2ms p99 20.7ms（60 次全 replace，无 deadline pass）
+  1MB pytest p50 34.1ms p99 43.9ms，其中内核 p50 16.3ms p99 20.0ms
+  20MB payload: 读取+定向解析 ≈9ms（预算 ≤50ms）
 
 MCP（echo server，tools/list 原始 JSON 字节数）:
   direct 5220B → 经代理 1969B（-62.3%），且仍注入 tokenless_retrieve
 ```
+
+> **diff 的已知限制**：L2 只省略大段未改动上下文（>8 行才裁到首尾各 3 行）。`git diff` 默认 `-U3`，
+> hunk 上下文本来就少，所以典型 diff（含针孔样本）节省率为 0%、走 `pass` 原样输出——这是有意选择，
+> 避免删掉 `+/-` 语义行。只有 `-U10` 以上或大段连续未改动区域才会真正压缩。
 
 > html / git-status / git-log 默认是 L1（信息保持）或直接放行：这三类原始输出本身信息密度低、
 > 语义敏感（分支状态、提交历史、页面结构），宁可不省也不改写。需要更激进可配 `level_max = 2`。
@@ -137,6 +141,7 @@ python3 eval/ab.py --tasks eval/tasks.example.jsonl \
 5. `eval/ab.py` 已把这 5 项全部量化：`--usage-file` 让 agent 每次写
    `{"tokens":…,"turns":…,"tool_calls":…}`，不给时退化为 `tokenless stats`（只对实验侧有效）；
    墙钟总是实测；`--dry-run` 只打印配对计划、不调用 agent。
+   命令模板先按 shell 规则切分，再逐参数替换 `{prompt}`/`{id}`，带空格的提示不会被拆成多个参数。
 6. 用 `tokenless stats compare <sessionA> <sessionB>` 直接对比两个会话的 token 明细。
 
 通过标准（同时满足）：
@@ -223,7 +228,7 @@ PY
 
 任何改动压缩/守卫逻辑的 PR 必须：
 
-1. `scripts/test.sh` 全绿（含 32 项 selftest）与 `python3 eval/pinhole.py` visible ≥ 99%；
+1. `scripts/test.sh` 全绿（含 39 项 selftest）与 `python3 eval/pinhole.py` visible ≥ 99%；
 2. 若引入新的输出形态，先在 `fixtures/<class>/` 加样本，再改代码；
 3. 不允许降低 `min_saved_pct` / `net_win_min_tokens`，也不允许把针孔门槛从 visible 改成 retrieve；
 4. 若改动影响守卫语义，必须在 `docs/protocol.md` 的第 4 节同步更新。

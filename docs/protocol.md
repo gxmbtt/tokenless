@@ -42,8 +42,9 @@
 | `result.text` | 是* | 纯文本输出。与 `stdout`/`stderr` 同时为空才算空 |
 | `result.stdout` / `stderr` | 否 | 二者非空时按 `stdout + "\n" + stderr` 合并 |
 | `result.exit_code` | 否 | 退出码，只用于标记与统计，不参与压缩决策 |
-| `result.truncated` | 否 | 上层已截断过（如 20MB 快速解析路径）；为真时内核不再二次截断 |
-| `result.input_bytes` | 否 | 原始输出的真实字节数，用于如实统计与 banner（不按截断后长度虚报节省） |
+| `result.truncated` | 否 | 上层已截断过；为真时内核不再二次截断，也不会把半截内容写进 stash |
+| `result.input_bytes` | 否 | 原始输出的真实字节数（反转义后），用于如实统计与 banner（不按截断后长度虚报节省） |
+| `result.payload_truncated` | 否 | 上游已丢弃输出中段（>4MB 快速解析）。为真时内核**拒绝 stash**，并明确标注 `NOT recoverable` |
 
 \* `text`/`stdout`/`stderr` 至少有一个非空，否则直接 `pass`。
 
@@ -124,7 +125,8 @@ index: test_case_{00000..02999} | 214:schema.sql:7 | sha=deadbeefcafe | src/a.rs
   错误行（≤ 5）、采样说明（`last_test=` / 截断说明）。
 * `index`（**事实索引**）逐条列出被省略区域的唯一事实，是「准确率优先」的核心：
   错误/告警行、用例名（规律名用 `test_case_{00000..02999}` 无损区间编码）、`file:line`、
-  标识符/SHA、JSON/CSV 关键字段、搜索符号（`file: 行号:符号`）。
+  标识符/SHA、JSON/CSV 关键字段、搜索符号（`file: 行号:符号`，同文件同前缀的符号进一步
+  编码成 `prefix{0..7}@1,2,3`，信息可无损展开）。
   索引**不做截断**：压缩阶段就按预算（≈输入大小，上限 1MB）累计，超预算整次 `pass`；
   守卫再按最终渲染结果逐条复核（`index_not_visible` 即失败）。
 * 没有 stash（`stash.enabled=false` 或写入失败，例如 >4MB）时，标记形态为
@@ -133,11 +135,14 @@ index: test_case_{00000..02999} | 214:schema.sql:7 | sha=deadbeefcafe | src/a.rs
   数组会在末尾 patch `{"_tokenless_omitted":N,"_tokenless_retrieve":"…","_tokenless_facts":"…"}`；
   对象在最后一个 `}` 前插入 `_tokenless: {retrieve, facts}`。`_tokenless_facts` 里含上面两行。
 * **>1MB 截断**：输出首行是
-  `[tokenless] input truncated: <total>B total, analyzed first/last of 1048576B; middle recoverable: tokenless retrieve`
-  或 `middle NOT recoverable (stash disabled or too large)`；JSON 类别改为 `_tokenless_truncated: true`。
+  `[tokenless] input truncated: <total>B total, analyzed <n>B (head+tail); middle recoverable: tokenless retrieve`
+  或 `middle NOT recoverable (...)`；`<n>` 是**实际参与分析**的字节数，不是配置上限；
+  `<total>B` 是反转义后的真实字节数。JSON 类别改为 `_tokenless_truncated: true`。
   统计里的 `tokens_before` 只按**实际分析的头尾部分**估算（不按完整原文虚报节省），并带 `truncated=true`。
-  20MB 级别的 payload 由 `hook` 的定向解析先截断（保留头尾各 ~480KB 并插入可见提示），
-  真实字节数通过 `result.input_bytes` 传给内核，banner 与统计仍按真实大小报告。
+* **快速解析（>512KB payload）**：反转义后 ≤4MB 时**保留完整原文**（stash/retrieve 逐字一致）；
+  超过 4MB（如 5MB/20MB）才保留头尾各 ~480KB，此时 `payload_truncated=true`，
+  内核**不写 stash**，banner 明确 `NOT recoverable`——绝不拿缺行的“原文”冒充可恢复。
+  `input_bytes` 始终是反转义后的真实字节数，20MB 读取+解析在本机约 9ms（预算 50ms）。
 
 ---
 

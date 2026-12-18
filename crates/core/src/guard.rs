@@ -80,9 +80,8 @@ pub fn guard(
     for line in compressed.lines() {
         coverage.insert(coverage_key(line));
     }
-    for item in ledger.items() {
-        coverage.insert(coverage_key(item));
-    }
+    // 错误行在压缩阶段已经登记到 facts.errors（省略区同样会登记），这里只补它；
+    // 不再逐条清洗几百 KB 的事实索引——那是 1MB 检索列表上的最大单笔浪费。
     for e in &res.facts.errors {
         coverage.insert(coverage_key(e));
     }

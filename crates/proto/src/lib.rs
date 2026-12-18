@@ -45,9 +45,21 @@ pub struct ResultPayload {
     /// 原始输出的真实字节数（宿主/快速解析已在本层截断时用，用于如实报告）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_bytes: Option<usize>,
+    /// 宿主/快速解析是否已丢弃输出中段：此时 `text` 不是完整原文，
+    /// 内核不能拿它做 stash/retrieve，也不能宣称“可恢复”。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub payload_truncated: bool,
 }
 
 impl ResultPayload {
+    /// 合并 stdout/stderr 的借用版本：只有真的需要拼接时才分配。
+    pub fn combined_view(&self) -> std::borrow::Cow<'_, str> {
+        if !self.text.is_empty() && self.stdout.is_empty() && self.stderr.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.text);
+        }
+        std::borrow::Cow::Owned(self.combined())
+    }
+
     /// 合并 stdout/stderr，保留退出码语义。
     pub fn combined(&self) -> String {
         if !self.text.is_empty() && self.stdout.is_empty() && self.stderr.is_empty() {

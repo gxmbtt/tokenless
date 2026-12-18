@@ -288,7 +288,15 @@ pub fn join_lines(lines: &[String]) -> String {
 
 /// 归一化：去 ANSI、去行尾空白、连续空行压缩为一行。
 pub fn normalize_lines(text: &str) -> Vec<String> {
-    let raw = split_lines(&strip_ansi(text));
+    // 没有 ANSI 转义时不要整段复制一份：1MB 输入上这一步是纯浪费。
+    let ansi;
+    let body: &str = if text.contains('\x1b') {
+        ansi = strip_ansi(text);
+        &ansi
+    } else {
+        text
+    };
+    let raw = split_lines(body);
     let mut out = Vec::with_capacity(raw.len());
     let mut blank = 0usize;
     for line in raw {
@@ -767,7 +775,7 @@ fn push_token(out: &mut String, tok: &str, max_chars: usize) -> bool {
 }
 
 /// 拆出结尾的十进制数字串；没有数字时返回 `None`。
-fn split_trailing_digits(s: &str) -> Option<(&str, &str)> {
+pub fn split_trailing_digits(s: &str) -> Option<(&str, &str)> {
     let b = s.as_bytes();
     let mut i = b.len();
     while i > 0 && b[i - 1].is_ascii_digit() {
@@ -780,7 +788,7 @@ fn split_trailing_digits(s: &str) -> Option<(&str, &str)> {
 }
 
 /// 判断 `d2` 是否是 `d1` 之后第 `step` 个数（按零填充宽度比较）。
-fn is_seq(d1: &str, d2: &str, step: usize) -> bool {
+pub fn is_seq(d1: &str, d2: &str, step: usize) -> bool {
     let a: u64 = d1.parse().unwrap_or(u64::MAX);
     let b: u64 = d2.parse().unwrap_or(u64::MAX);
     a != u64::MAX && b != u64::MAX && b == a.saturating_add(step as u64)
