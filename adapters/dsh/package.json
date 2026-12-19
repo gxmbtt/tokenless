@@ -5,6 +5,11 @@
   "type": "module",
   "main": "index.js",
   "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "peerDependencies": {
     "dsh": ">=0.1.0"
   }

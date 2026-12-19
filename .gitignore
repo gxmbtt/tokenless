@@ -1,5 +1,6 @@
 /target
 /tokenless
+/bin
 *.tokenless.bak
 .tokenless-tmp-*
 # Python 评测脚本的字节码缓存：绝不入库（曾误入包内）。

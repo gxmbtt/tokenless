@@ -44,5 +44,9 @@ pub static DSH_FILES: &[(&str, &str)] = &[
         "package.json",
         include_str!("../../../adapters/dsh/package.json"),
     ),
+    (
+        "cordis.patch.yml",
+        include_str!("../../../adapters/dsh/cordis.patch.yml"),
+    ),
     ("index.js", include_str!("../../../adapters/dsh/index.js")),
 ];
