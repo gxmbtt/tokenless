@@ -1,0 +1,9 @@
+{
+  "//": "tokenless：WorkBuddy 只承诺 MCP 面。合并进 ~/.workbuddy/mcp.json。",
+  "mcpServers": {
+    "tokenless": {
+      "command": "tokenless",
+      "args": ["mcp", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}

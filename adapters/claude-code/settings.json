@@ -1,0 +1,17 @@
+{
+  "//": "tokenless：Claude Code PostToolUse 输出改写（主路径）。合并进 ~/.claude/settings.json。MCP 兜底不在这里，见 adapters/claude-code/mcp.json（写入 ~/.claude.json）。",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tokenless hook --host claude-code --event post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "tokenless-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "tokenless 命令行：hook / mcp / run / stats / doctor / install / selftest"
+
+[[bin]]
+name = "tokenless"
+path = "src/main.rs"
+
+[dependencies]
+tokenless-core = { path = "../core" }
+tokenless-proto = { path = "../proto" }
+serde.workspace = true
+serde_json.workspace = true

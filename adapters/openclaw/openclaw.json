@@ -1,0 +1,9 @@
+{
+  "//": "tokenless：OpenClaw 的真实配置是 ~/.openclaw/openclaw.json；它没有 Claude 风格的 PostToolUse command hook（hook 走插件 tool_result_persist），因此只承诺 MCP 代理。把 mcpServers 合并进 ~/.openclaw/openclaw.json。",
+  "mcpServers": {
+    "tokenless": {
+      "command": "tokenless",
+      "args": ["mcp", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}

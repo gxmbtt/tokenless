@@ -1,0 +1,5 @@
+# @tokenless/dsh bundle layer: 把插件插进 profile 的 Cordis 树
+- insert:
+    - id: tokenless
+      name: "@tokenless/dsh"
+      config: {}

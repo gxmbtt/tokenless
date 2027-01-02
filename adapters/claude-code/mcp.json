@@ -1,0 +1,9 @@
+{
+  "//": "tokenless：Claude Code 的 MCP 配置在 ~/.claude.json（用户级）或项目 .mcp.json，不在 ~/.claude/settings.json。把下面条目合并进 ~/.claude.json 的顶层 mcpServers。",
+  "mcpServers": {
+    "tokenless": {
+      "command": "tokenless",
+      "args": ["mcp", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}

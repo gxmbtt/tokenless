@@ -1,0 +1,11 @@
+{
+  "//": "tokenless：ZCode 的 PostToolUse 不能替换输出，因此只接 MCP 代理。合并进 ~/.zcode/cli/config.json。",
+  "mcp": {
+    "servers": {
+      "tokenless": {
+        "command": "tokenless",
+        "args": ["mcp", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+      }
+    }
+  }
+}
